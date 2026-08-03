@@ -1,0 +1,108 @@
+# Every line in this file is a comment, and that is not a stylistic choice.
+#
+# /sbin/hotplug-call sources every file in the class directory -- "for script in
+# $(ls /etc/hotplug.d/$1/*); do . $script; done" -- so a plain-text README
+# dropped in here would be fed to the shell on every single announcement. The
+# result is a page of "command not found" in syslog per connectivity change,
+# arriving mixed in with the events an operator is trying to read, from the file
+# that was supposed to be explaining them.
+#
+# ---------------------------------------------------------------------------
+#
+# Scripts in this directory are run by connectivityd, once per announcement, via
+# /sbin/hotplug-call. They are sourced by that script in the usual way, so they
+# run as root in a shell that has already loaded /lib/functions.sh.
+#
+# This is an edge, not a poll. A script here is called when something changed,
+# or when a probe completed on an uplink that is not full -- never on a
+# schedule. An uplink that leaves the set because its interface is down, has
+# no device or has no default route is announced once more, as none, before it
+# goes, unless none is the state that it has already. Do not use it to sample the current state; read
+# /var/run/connectivity/state or ask ubus for that.
+#
+# The environment:
+#
+#   ACTION           always "change". REPEAT is what distinguishes a transition
+#                    from a re-announcement, and having two variables that could
+#                    disagree about that is how a script ends up trusting the
+#                    wrong one.
+#   CONNECTIVITY     the uplink's new state: unknown, none, portal, limited or
+#                    full
+#   PREVIOUS         the state it had before this announcement
+#   UPLINK           which uplink this is about
+#   DEVICE           its l3 device. Not set when it has none.
+#   FAMILY           per-family states, as "4=<state>,6=<state>"
+#   REASON           a short machine-readable token, listed here by the state
+#                    it arrives with.
+#                    unknown, a measurement is still to come: startup,
+#                    interface_up, device_changed, route_changed.
+#                    unknown, the daemon cannot measure this uplink:
+#                    curl_missing, bind_failed, no_probe, no_status,
+#                    probe_unsupported, probe_broken, probe_url_malformed,
+#                    probe_write_failed, probe_read_failed, probe_no_memory,
+#                    probe_stalled.
+#                    none: interface_down, no_device, no_default_route.
+#                    portal: portal_redirect, portal_auth, portal_body,
+#                    portal_address, portal_oversized, portal_redirect_loop.
+#                    limited: dns, connect, timeout, tls, reset, empty_reply,
+#                    http_error, probe_failed.
+#                    full: ok.
+#                    Match on the ones you care about and treat the rest as
+#                    "some other reason"; the list grows within a schema.
+#   PORTAL_HOST      where the interception points, when it announced itself:
+#                    the Location host of a redirect, or the private address
+#                    that answered. Not set otherwise, including for many real
+#                    portals.
+#   GLOBAL           the rollup over every uplink, any-ok-wins
+#   GLOBAL_PREVIOUS  what the rollup was before its last change
+#   GLOBAL_REASON    the reason token that belongs to the rollup: the tokens of
+#                    REASON, or no_uplink when there is no uplink at all and
+#                    one can still appear. When "option auto" is off and no
+#                    uplink section is in use, no uplink can appear, and the
+#                    token is no_probe.
+#   GENERATION       a counter that advances only on real transitions
+#   INSTANCE         an opaque id for this connectivityd process
+#   REPEAT           1 for a re-announcement that is not a transition, else 0
+#
+# A variable that is "not set" above is absent from the environment. In a
+# script that runs without "set -u" it reads as empty.
+#
+# Every state file under /var/run/connectivity is already written by the time a
+# script here starts, so reading one is safe and returns the state that caused
+# this call.
+#
+# Two rules worth keeping.
+#
+# Treat "unknown" as permission to proceed, in a script that reports a verdict
+# or prefers one uplink to another. It is the value before the first probe,
+# after an interface event and when the daemon cannot measure, and it is what
+# such a script must assume when this package is not installed at all. A script
+# that blocks on anything other than a positive verdict, and has no rule for
+# the router where connectivity checking is not running, will block there.
+#
+# A script that has to wait for "full" is the exception, and the hysteria dial
+# gate is the one in this feed. It cannot proceed on every "unknown", because
+# that is also the value in the seconds before an uplink's first verdict. It
+# waits while REASON says that a measurement is still to come, with no
+# deadline, and it proceeds when REASON is one of the "cannot measure" tokens
+# above, and when the daemon is absent, disabled or not running.
+#
+# Return quickly. hotplug-call runs these serially, and connectivityd runs one
+# hotplug-call at a time, in the order of the announcements: the call for an
+# announcement starts when the call before it has ended. A script that sleeps
+# holds up every script after it and every later announcement. At most 32
+# calls wait; when one more arrives, the oldest call that waits is dropped and
+# the daemon logs it. The state files do not wait for a script, so they stay
+# current. Anything slow belongs in a service this script starts, not in the
+# script.
+#
+# A minimal example, which would go in a file of its own beside this one:
+#
+#   [ "$ACTION" = change ] || return 0
+#   [ "$CONNECTIVITY" = portal ] || return 0
+#   logger -t portal "$UPLINK is behind a captive portal${PORTAL_HOST:+ at $PORTAL_HOST}"
+#
+# "return" rather than "exit": these are sourced. hotplug-call wraps each one in
+# its own subshell, so an exit would end that subshell rather than the run -- but
+# "return" is what a sourced fragment should use regardless, and it stays correct
+# if that wrapper ever changes.

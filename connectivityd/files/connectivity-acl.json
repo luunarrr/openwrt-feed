@@ -1,0 +1,18 @@
+{
+	"connectivity-read": {
+		"description": "Read per-uplink connectivity state",
+		"read": {
+			"ubus": {
+				"connectivity": [ "list", "status" ]
+			}
+		}
+	},
+	"connectivity-recheck": {
+		"description": "Force a connectivity re-check",
+		"write": {
+			"ubus": {
+				"connectivity": [ "recheck" ]
+			}
+		}
+	}
+}

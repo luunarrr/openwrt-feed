@@ -1,0 +1,3 @@
+# Signing material. The private half must never be committed; it belongs
+# in the FEED_SIGNING_KEY secret and nowhere else.
+*.pem

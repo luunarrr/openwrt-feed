@@ -1,0 +1,268 @@
+#!/bin/sh
+# What each WAN uplink can currently reach, as a table.
+#
+#   connectivity-status [-j] [uplink ...]
+#
+# Exit status is the worst thing found, so this drops into a cron check or a
+# shell conditional without anything having to parse it:
+#
+#   0  every uplink reports full
+#   1  the router has internet -- some uplink is full -- but not all of them do
+#   2  no uplink is full, which includes the case where nothing is known yet
+#
+# Two is deliberately the answer for "unknown" as well as for "broken". A script
+# using the exit status is asking "can I rely on this router's internet right
+# now", and the honest answer before the first probe completes is no. A script
+# that wants the fail-open reading instead should read the state itself, where
+# unknown and limited are different words.
+
+RUNDIR=/var/run/connectivity
+
+usage() {
+	cat <<'EOF'
+Usage: connectivity-status [-j] [uplink ...]
+
+  -j   print the raw ubus document instead of a table
+EOF
+}
+
+json=0
+
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	-j | --json)
+		json=1
+		shift
+		;;
+	-h | --help)
+		usage
+		exit 0
+		;;
+	--)
+		shift
+		break
+		;;
+	-*)
+		usage >&2
+		exit 2
+		;;
+	*)
+		break
+		;;
+	esac
+done
+
+have() {
+	command -v "$1" >/dev/null 2>&1
+}
+
+# The ubus object is the source of truth and the files are the fallback, in that
+# order, because only the daemon can answer a question about an uplink it is
+# still measuring. The files exist for the case this command cannot cover: a
+# hotplug script that has to read the state that woke it without forking ubus.
+USE_UBUS=0
+DOC=
+
+if have ubus && have jsonfilter; then
+	DOC=$(ubus call connectivity status 2>/dev/null)
+	[ -n "$DOC" ] && USE_UBUS=1
+fi
+
+if [ "$json" = 1 ]; then
+	if [ "$USE_UBUS" = 1 ]; then
+		printf '%s\n' "$DOC"
+		exit 0
+	fi
+	echo "connectivity-status: the connectivity ubus object is not answering" >&2
+	exit 2
+fi
+
+# A name that is about to be embedded in a jsonfilter expression and printed.
+# The daemon refuses to create an uplink whose name is not of this shape, so a
+# name that fails here did not come from the daemon.
+valid_name() {
+	case "$1" in
+	"" | *[!A-Za-z0-9_.-]*) return 1 ;;
+	esac
+	return 0
+}
+
+jf() {
+	printf '%s' "$DOC" | jsonfilter -q -e "$1" 2>/dev/null
+}
+
+# Seconds as the coarse duration a human reads at a glance, matching
+# hysteria-ppp-status so that two commands on one router do not format the same
+# quantity differently.
+duration() {
+	local s="$1"
+	[ -n "$s" ] && [ "$s" -ge 0 ] 2>/dev/null || {
+		printf -- '-'
+		return
+	}
+	if [ "$s" -ge 86400 ]; then
+		printf '%dd %02dh' $((s / 86400)) $(((s % 86400) / 3600))
+	elif [ "$s" -ge 3600 ]; then
+		printf '%dh %02dm' $((s / 3600)) $(((s % 3600) / 60))
+	elif [ "$s" -ge 60 ]; then
+		printf '%dm %02ds' $((s / 60)) $((s % 60))
+	else
+		printf '%ds' "$s"
+	fi
+}
+
+# Whether an uplink was asked for. No arguments means all of them.
+wanted() {
+	[ "$#" -le 1 ] && return 0
+	local want="$1"
+	shift
+	while [ "$#" -gt 0 ]; do
+		[ "$1" = "$want" ] && return 0
+		shift
+	done
+	return 1
+}
+
+degraded=0
+any=0
+global=unknown
+
+print_row() {
+	printf '%-12s %-10s %-14s %-14s %-14s %-10s %s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$7"
+}
+
+# The rollup and the names of the uplinks. Without the daemon or without
+# jsonfilter they come from the files, which carry the same fields under the
+# same names for this purpose.
+#
+# The glob of the uplink directory has no filter, because the directory holds
+# one file per uplink and nothing else. The daemon writes each temporary in
+# /var/run/connectivity/.tmp for this reason: a temporary named uplink/wan.tmp
+# would be caught by the glob and printed as an uplink called "wan.tmp", a row
+# that exists only between a write and a rename. See write_atomic in
+# connectivityd: the two sides have to agree, and this is the reader's half of
+# that agreement.
+if [ "$USE_UBUS" = 1 ]; then
+	global=$(jf '@.global')
+	[ -n "$global" ] || global=unknown
+
+	names=$(jf '@.uplinks[*].name')
+else
+	[ -r "$RUNDIR/state" ] && read -r global < "$RUNDIR/state" 2>/dev/null
+	[ -n "$global" ] || global=unknown
+
+	names=
+	for f in "$RUNDIR"/uplink/*; do
+		[ -r "$f" ] || continue
+		names="$names ${f##*/}"
+	done
+fi
+
+print_row UPLINK DEVICE STATE IPV4 IPV6 FOR REASON
+matrix_blocks=""
+
+# One row for each uplink.
+#
+# A state file is sourced in a subshell, so that one malformed file cannot leak
+# a variable into the next iteration, and so that a value that contains a
+# newline cannot reach the shell that runs this loop. The daemon writes these
+# files quoted for this parse.
+#
+# The files record when the state was entered, in seconds since boot, because
+# the wall clock of a router is 1970 until NTP sets it. So the age is calculated
+# from the uptime and not from date(1).
+#
+# In the read of /proc/uptime, 2>/dev/null comes before the input redirection.
+# The shell processes redirections from left to right and reports a failed one
+# on the stderr of that moment, so a 2>/dev/null after it suppresses nothing.
+# The read runs for each uplink, so the message would appear between two rows
+# of the table.
+for name in $names; do
+	valid_name "$name" || continue
+	wanted "$name" "$@" || continue
+
+	if [ "$USE_UBUS" = 1 ]; then
+		base="@.uplinks[\"$name\"]"
+		state=$(jf "$base.state")
+		device=$(jf "$base.device")
+		family4=$(jf "$base.families[\"4\"]")
+		family6=$(jf "$base.families[\"6\"]")
+		age=$(jf "$base.age")
+		reason=$(jf "$base.reason")
+		portal_host=$(jf "$base.portal_host")
+		g_http=$(jf "$base.matrix.global.http")
+		g_https=$(jf "$base.matrix.global.https")
+		g_ping=$(jf "$base.matrix.global.ping")
+		cn_http=$(jf "$base.matrix.chinamainland.http")
+		cn_https=$(jf "$base.matrix.chinamainland.https")
+		cn_ping=$(jf "$base.matrix.chinamainland.ping")
+	else
+		vals=$(
+			state= device= family4= family6= since= reason= portal_host=
+			global_http= global_https= global_ping=
+			chinamainland_http= chinamainland_https= chinamainland_ping=
+			# shellcheck disable=SC1090  # written by the daemon at runtime
+			. "$RUNDIR/uplink/$name" 2>/dev/null || exit 0
+			printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+				"$state" "$device" "$family4" "$family6" \
+				"$since" "$reason" "$portal_host" \
+				"$global_http" "$global_https" "$global_ping" \
+				"$chinamainland_http" "$chinamainland_https" "$chinamainland_ping"
+		)
+		state=$(printf '%s' "$vals" | sed -n 1p)
+		device=$(printf '%s' "$vals" | sed -n 2p)
+		family4=$(printf '%s' "$vals" | sed -n 3p)
+		family6=$(printf '%s' "$vals" | sed -n 4p)
+		since=$(printf '%s' "$vals" | sed -n 5p)
+		reason=$(printf '%s' "$vals" | sed -n 6p)
+		portal_host=$(printf '%s' "$vals" | sed -n 7p)
+		g_http=$(printf '%s' "$vals" | sed -n 8p)
+		g_https=$(printf '%s' "$vals" | sed -n 9p)
+		g_ping=$(printf '%s' "$vals" | sed -n 10p)
+		cn_http=$(printf '%s' "$vals" | sed -n 11p)
+		cn_https=$(printf '%s' "$vals" | sed -n 12p)
+		cn_ping=$(printf '%s' "$vals" | sed -n 13p)
+
+		age=
+		if [ -n "$since" ]; then
+			read -r up _ 2>/dev/null < /proc/uptime
+			[ -n "$up" ] && age=$((${up%.*} - since))
+		fi
+	fi
+
+	[ -n "$state" ] || state=unknown
+	[ -n "$device" ] || device=-
+	[ -n "$family4" ] || family4=-
+	[ -n "$family6" ] || family6=-
+
+	note="$reason"
+	[ -n "$portal_host" ] && note="$reason via $portal_host"
+
+	print_row "$name" "$device" "$state" "$family4" "$family6" "$(duration "$age")" "$note"
+
+	if [ -n "$g_http$g_https$g_ping$cn_http$cn_https$cn_ping" ]; then
+		matrix_blocks="${matrix_blocks}
+matrix ($name):
+  $(printf '%-14s http=%-10s https=%-10s ping=%s' global "${g_http:--}" "${g_https:--}" "${g_ping:--}")
+  $(printf '%-14s http=%-10s https=%-10s ping=%s' chinamainland "${cn_http:--}" "${cn_https:--}" "${cn_ping:--}")"
+	fi
+
+	any=1
+	[ "$state" = full ] || degraded=1
+done
+
+if [ "$any" = 0 ]; then
+	echo "no uplinks are being measured" >&2
+	exit 2
+fi
+
+[ -n "$matrix_blocks" ] && printf '%s\n' "$matrix_blocks"
+echo
+echo "global: $global"
+
+# The rollup decides the exit status, not the rows: one full uplink means the
+# router has internet even where another does not, and that distinction is the
+# difference between exit 1 and exit 2.
+[ "$global" = full ] || exit 2
+[ "$degraded" = 1 ] && exit 1
+exit 0

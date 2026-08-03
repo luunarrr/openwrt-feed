@@ -1,0 +1,2680 @@
+#!/usr/bin/ucode -R
+// Per-uplink connectivity state for the rest of the router.
+//
+// Probes each WAN uplink with the browser vendors' own captive-portal
+// endpoints, folds the answers into NetworkManager's five-word vocabulary, and
+// publishes the result on ubus as the object "connectivity". The contract that
+// object presents is documented in the package README and is the deliverable;
+// this file is the thing that keeps it true.
+//
+// The interpreter line gives -R. Raw mode is the default of the ucode program,
+// and -R keeps the file a script also when the interpreter is started under the
+// name utpl. A template-mode interpreter prints the entire source to stdout and
+// exits 0, which procd reads as a service that started and finished, with no
+// error anywhere.
+//
+// Logging goes to stderr with warn() and reaches syslog because the init script
+// sets procd's stderr flag, so the daemon needs no log module in its dependency
+// list.
+
+let fs = require('fs');
+let uci = require('uci');
+let ubus = require('ubus');
+let uloop = require('uloop');
+
+// The classifier and the folds. A separate module because it is the part that
+// can be tested off a router -- see files/classify.uc and tests/.
+let cl = require('connectivity.classify');
+
+const SCHEMA = 1;
+
+const RUNDIR = '/var/run/connectivity';
+const UPLINKDIR = RUNDIR + '/uplink';
+const PROBEDIR = RUNDIR + '/probe';
+
+// Every temporary this daemon writes lands here, and specifically not beside
+// the file it is about to become. See write_atomic.
+const TMPDIR = RUNDIR + '/.tmp';
+
+const HOTPLUG_CALL = '/sbin/hotplug-call';
+const HOTPLUG_CLASS = 'connectivity';
+
+// An explicit, minimal environment for every child. Not tidiness: an http_proxy
+// or ALL_PROXY inherited from whatever started procd would send every probe on
+// the router through one proxy, at which point all uplinks measure the same
+// path and the per-uplink answer this daemon exists to give is a fiction. The
+// curl invocation also passes --noproxy, because it costs nothing to be sure.
+const CHILD_ENV = { PATH: '/usr/sbin:/usr/bin:/sbin:/bin' };
+
+// How long netifd chatter is allowed to settle before the interface list is
+// re-read. An ifup produces several notifications in a row and each one would
+// otherwise cost a ubus round trip.
+const REFRESH_DEBOUNCE_MS = 300;
+
+let conn = null;
+let obj = null;
+let sub = null;
+
+let cfg = {};
+let probes = [];
+let uplinks = {};
+
+let INSTANCE = null;
+let GENERATION = 0;
+let CYCLE_SERIAL = 0;
+let GLOBAL = cl.UNKNOWN;
+let GLOBAL_PREV = cl.UNKNOWN;
+
+let CURL = null;
+let PING = null;
+let NSLOOKUP = null;
+let TIMEOUT_BIN = null;
+
+let refresh_timer = null;
+let refresh_inflight = null;
+let refresh_again = false;
+
+// Forward declarations, and they are not stylistic.
+//
+// ucode does not hoist function declarations. A name is introduced into the
+// enclosing scope at the point its declaration is compiled, so a function whose
+// body mentions a function defined further down the file does not resolve to
+// that local at all -- it compiles to a global lookup, and the first time that
+// path runs the daemon dies with "attempt to call undefined value". The
+// scheduler is a cycle by nature (arm arms a timer that calls on_timer, which
+// starts a cycle, which arms the next timer), so there is no ordering that
+// avoids it and the names have to exist before either body is compiled.
+//
+// Declared here, assigned below. Anything that takes part in a cycle goes in
+// this list; everything else in this file is defined before it is used.
+let arm, on_timer, step_cycle, refresh_soon, retry_netifd, restore_files;
+
+let restoring = false;
+
+const HOTPLUG_QUEUE_MAX = 32;
+let hotplug_queue = [];
+let hotplug_busy = false;
+
+// The reattach-to-netifd timer and its current backoff in seconds. A live timer
+// here is what "we have lost netifd" looks like; the first dump that answers
+// cancels it.
+let resub_timer = null;
+let resub_delay = 0;
+
+// ---------------------------------------------------------------------------
+// Small helpers
+
+// One log line on stderr. warn() does not append a newline, so the line end is
+// added here: a syslog line that swallows the next one damages the diagnosis.
+function log(level, msg) {
+	warn(sprintf('connectivityd: %s: %s\n', level, msg));
+}
+
+function log_err(msg) { log('error', msg); }
+function log_warn(msg) { log('warning', msg); }
+function log_info(msg) { log('info', msg); }
+
+// Seconds and hundredths since boot.
+//
+// The wall clock is unusable here. A router with no RTC is in 1970 until NTP
+// lands and then jumps five decades in one step, so every age computed across
+// that moment is wrong by the size of the jump -- and the moment it happens is
+// exactly when the WAN has just come up, which is when this daemon is busiest.
+// Everything in the published document that looks like a time is seconds since
+// boot for that reason, and the README says so.
+//
+// Returns null when /proc/uptime cannot be read or is not in the kernel's
+// form. A time that is not known stays unknown in everything made from it.
+function uptime() {
+	let raw = fs.readfile('/proc/uptime', 64);
+	if (!raw)
+		return null;
+
+	let m = match(raw, /^([0-9]+)\.([0-9][0-9])/);
+	if (!m)
+		return null;
+
+	return { secs: int(m[1], 10), cs: int(m[2], 10) };
+}
+
+// Seconds since boot, or null when they cannot be read.
+function now() {
+	let up = uptime();
+
+	return up == null ? null : up.secs;
+}
+
+// Seconds from an earlier reading of now() to this moment, or null when either
+// end is not known.
+function elapsed(since) {
+	let t = now();
+
+	return (t == null || since == null) ? null : t - since;
+}
+
+// A whole number from an option. An option that is absent or empty gives the
+// built-in value with no message; a value that is present and is not a row of
+// digits is refused in the log, by option name, and gives the built-in value
+// too. A built-in value of null means that the option is then not set.
+function num(option, v, dflt) {
+	if (v == null || v == '')
+		return dflt;
+
+	let s = '' + v;
+
+	if (match(s, /^[0-9]{1,9}$/))
+		return int(s, 10);
+
+	if (dflt == null)
+		log_warn(sprintf('option %s is "%s", which is not a whole number of at most nine digits; the option is ignored', option, s));
+	else
+		log_warn(sprintf('option %s is "%s", which is not a whole number of at most nine digits; the built-in value %d is used', option, s, dflt));
+
+	return dflt;
+}
+
+// A boolean from an option, by the rule of config_get_bool in
+// /lib/functions.sh, so that the init script and this daemon read one option
+// the same way: 1, on, true, yes and enabled are true; 0, off, false, no and
+// disabled are false; the case is significant. Any other word is refused in
+// the log, by option name, and gives the built-in value.
+function bool(option, v, dflt) {
+	if (v == null || v == '')
+		return dflt;
+
+	let s = '' + v;
+
+	if (s == '1' || s == 'on' || s == 'true' || s == 'yes' || s == 'enabled')
+		return true;
+	if (s == '0' || s == 'off' || s == 'false' || s == 'no' || s == 'disabled')
+		return false;
+
+	log_warn(sprintf('option %s is "%s", which is not a boolean; the built-in value %s is used',
+			 option, s, dflt ? '1' : '0'));
+
+	return dflt;
+}
+
+// A name that becomes a path component and an environment variable's value.
+//
+// The same rule the rest of this project applies to interface names, and for
+// the same reason: uplink names arrive from UCI section names and from netifd,
+// are concatenated into /var/run/connectivity/uplink/<name>, and are handed to
+// a hotplug script. Checked once, where a name enters, rather than at each of
+// the places it is later joined to something.
+function valid_name(name) {
+	if (!name || length(name) > 32)
+		return false;
+	return match(name, /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/) ? true : false;
+}
+
+// Quote a value for a file that a shell will source. The uplink state files are
+// written in key='value' form so that a hotplug script or a cron job can read
+// them with a plain "." -- which means every value in them has to survive that
+// parse. A portal host is a string chosen by whatever is intercepting the
+// connection, so this is not decorative.
+function shq(v) {
+	return "'" + replace('' + v, /'/g, "'\\''") + "'";
+}
+
+// Make each directory of the run directory that is absent. Returns true when
+// at least one was made, which means that files this daemon wrote are gone.
+// fs.mkdir makes one level and fails where the directory exists, so the four
+// are made from the top down and a failure is not an error here.
+function make_rundirs() {
+	let made = false;
+
+	for (let dir in [ RUNDIR, UPLINKDIR, PROBEDIR, TMPDIR ])
+		if (fs.mkdir(dir, 0o755))
+			made = true;
+
+	return made;
+}
+
+// One attempt to put data at path through the temporary tmp. Returns null when
+// the file is in place, and the text for the log when it is not.
+//
+// The size on disk is compared with the data, because fs.writefile reports
+// what it handed to the C library and not what reached the filesystem: on a
+// full tmpfs the bytes are lost when the file is closed, and the rename would
+// then install an empty file. The mode is 644 whatever umask procd has, so
+// that an unprivileged reader can open the file.
+function write_once(tmp, path, data) {
+	if (fs.writefile(tmp, data) == null)
+		return sprintf('cannot write %s: %s', tmp, fs.error());
+
+	let st = fs.stat(tmp);
+
+	if (!st || st.size != length(data)) {
+		fs.unlink(tmp);
+		return sprintf('cannot write %s: the file is not complete on disk', tmp);
+	}
+
+	fs.chmod(tmp, 0o644);
+
+	if (!fs.rename(tmp, path)) {
+		let err = sprintf('cannot rename %s to %s: %s', tmp, path, fs.error());
+
+		fs.unlink(tmp);
+		return err;
+	}
+
+	return null;
+}
+
+// Write a file so that no reader can ever see a partial one.
+//
+// Temp plus rename, because these files exist to be read by a script that was
+// woken by an edge, and a reader arriving between the truncate and the write of
+// a plain redirect sees an empty file -- which for a state file means the
+// script decides the router has no connectivity information and takes the
+// fallback path, on a router that is perfectly healthy.
+//
+// The temporary goes in RUNDIR/.tmp rather than next to its target, and that is
+// the half of this that consumers depend on. /var/run/connectivity/uplink is
+// enumerated -- connectivity-status globs it, and so does anything else that
+// wants the list of uplinks without forking ubus -- so a temporary written as
+// uplink/wan.tmp is caught by that glob and read as an uplink named "wan.tmp":
+// a phantom that appears and vanishes with every write. Keeping temporaries out
+// of the directory altogether is what makes "one file per uplink and nothing
+// else" true for every reader, present and future, rather than a filter each of
+// them has to remember to reimplement. connectivity-status carries the matching
+// comment where it globs.
+//
+// The directory's name starts with a dot so that a glob of RUNDIR itself does
+// not gain a phantom entry in place of the one just removed from uplink/.
+//
+// There is one temporary per target name. This is a single-threaded
+// interpreter and the rename is done before the function returns, so two
+// temporaries of one name are never live together.
+//
+// A failed attempt is repeated once, and only when a directory of the run
+// directory was absent and is made again: that is the failure a second attempt
+// repairs. Every other file went with the directory, so when the second attempt
+// succeeds all of them are written again by restore_files.
+function write_atomic(path, data) {
+	let tmp = TMPDIR + '/' + replace(path, /^.*\//, '');
+	let err = write_once(tmp, path, data);
+
+	if (err != null && make_rundirs()) {
+		err = write_once(tmp, path, data);
+
+		if (err == null)
+			restore_files();
+	}
+
+	if (err != null) {
+		log_err(err);
+		return false;
+	}
+
+	return true;
+}
+
+function mkdirp(path) {
+	if (fs.stat(path))
+		return true;
+	if (!fs.mkdir(path, 0o755)) {
+		log_err(sprintf('cannot create %s: %s', path, fs.error()));
+		return false;
+	}
+	return true;
+}
+
+// Remove every entry of a directory this daemon owns, and keep the directory.
+// The entries are plain files; a name that cannot be removed is left where it
+// is and the next write of that name replaces it.
+function empty_dir(path) {
+	let names = fs.lsdir(path);
+
+	if (type(names) != 'array')
+		return;
+
+	for (let name in names)
+		if (name != '.' && name != '..')
+			fs.unlink(path + '/' + name);
+}
+
+// ---------------------------------------------------------------------------
+// Configuration
+
+// Read /etc/config/connectivity into one configuration object.
+//
+// A missing or unreadable config is not a reason to die, and it is not hidden
+// either. The timings have defaults in this file, which are the shipped ones.
+// The probes do not: an endpoint list is a choice the configuration makes, so
+// without the file there is nothing to probe with and every uplink is published
+// as unknown with the reason no_probe.
+//
+// A probe that cannot distinguish a portal login page from a success is refused
+// and the refusal is logged, so that an operator does not look at a
+// configuration that says the probe is enabled while the daemon never runs it.
+function load_config() {
+	let c = { probes: [], uplinks: [] };
+	let cursor;
+	let loaded = null;
+
+	try {
+		cursor = uci.cursor();
+		loaded = cursor.load('connectivity');
+	}
+	catch (e) {
+		cursor = null;
+	}
+
+	if (!cursor || !loaded)
+		log_warn('cannot read /etc/config/connectivity: the timings are the built-in ones and there is no probe');
+
+	function g(option, dflt) {
+		if (!cursor)
+			return dflt;
+		let v = cursor.get('connectivity', 'globals', option);
+		return (v == null || v == '') ? dflt : v;
+	}
+
+	function gnum(option, dflt) {
+		return num(option, g(option, null), dflt);
+	}
+
+	function gbool(option, dflt) {
+		return bool(option, g(option, null), dflt);
+	}
+
+	function positive(option, dflt) {
+		let v = gnum(option, dflt);
+
+		if (v >= 1)
+			return v;
+
+		log_warn(sprintf('option %s is %d, which stops the measurement; the built-in value %d is used', option, v, dflt));
+		return dflt;
+	}
+
+	c.enabled = gbool('enabled', true);
+	c.auto = gbool('auto', true);
+
+	c.interval_unknown = positive('interval_unknown', 5);
+	c.interval_unknown_max = positive('interval_unknown_max', 60);
+	c.interval_limited = positive('interval_limited', 10);
+	c.interval_limited_max = positive('interval_limited_max', 600);
+	c.interval_chinamainland = positive('interval_chinamainland', 15);
+	c.interval_chinamainland_max = positive('interval_chinamainland_max', 300);
+	c.interval_portal = positive('interval_portal', 30);
+	c.interval_full = gnum('interval_full', 1800);
+
+	c.timeout = positive('timeout', 3);
+	c.connect_timeout = gnum('connect_timeout', 2);
+	c.ping_timeout = positive('ping_timeout', 2);
+
+	c.resolve = gbool('resolve', true);
+	c.resolve_timeout = gnum('resolve_timeout', 2);
+	c.resolve_ttl = gnum('resolve_ttl', 300);
+
+	c.recheck_min_interval = gnum('recheck_min_interval', 10);
+	c.hotplug = gbool('hotplug', true);
+
+	if (c.connect_timeout > c.timeout)
+		c.connect_timeout = c.timeout;
+
+	if (c.resolve_timeout < 1) {
+		log_warn('resolve_timeout is below one second, which no resolver accepts; one second is used');
+		c.resolve_timeout = 1;
+	}
+
+	if (cursor) {
+		cursor.foreach('connectivity', 'probe', function(s) {
+			let name = s['.name'];
+			let scope = (s.scope == null || s.scope == '') ? 'global' : s.scope;
+			let kind = (s.type == null || s.type == '') ? null : s.type;
+			if (kind == null) {
+				if (s.host && !s.url)
+					kind = 'ping';
+				else if (s.url && lc(substr(s.url, 0, 8)) == 'https://')
+					kind = 'https';
+				else
+					kind = 'http';
+			}
+			let spec = {
+				name: name,
+				scope: scope,
+				type: kind,
+				url: s.url,
+				host: (s.host == null || s.host == '') ? null : s.host,
+				expect: (s.expect == null || s.expect == '') ? null : s.expect,
+				status: num(name + '.status', s.status, null),
+				family: (s.family == null || s.family == '') ? 'any' : s.family,
+				enabled: bool(name + '.enabled', s.enabled, true)
+			};
+
+			if (!spec.enabled)
+				return;
+
+			let bad = cl.check_probe(spec);
+			if (bad) {
+				log_err(sprintf('probe %s ignored: %s', name, bad));
+				return;
+			}
+
+			if (spec.type != 'ping')
+				spec.parsed = cl.parse_url(spec.url);
+
+			push(c.probes, spec);
+		});
+
+		cursor.foreach('connectivity', 'uplink', function(s) {
+			let name = s['.name'];
+			if (!bool(name + '.enabled', s.enabled, true))
+				return;
+			if (!valid_name(name)) {
+				log_err(sprintf('uplink section "%s" ignored: the name becomes a file name and a hotplug variable', name));
+				return;
+			}
+			push(c.uplinks, {
+				name: name,
+				interface: (s.interface == null || s.interface == '') ? name : s.interface
+			});
+		});
+	}
+
+	if (!length(c.probes))
+		log_warn('no usable probe is configured, so every uplink is published as unknown with the reason no_probe');
+
+	if (!c.auto && !length(c.uplinks))
+		log_err('option auto is off and no uplink section is in use, so no uplink is measured; the rollup is published as unknown with the reason no_probe, which tells a consumer that this daemon cannot measure');
+
+	return c;
+}
+
+// ---------------------------------------------------------------------------
+// What netifd knows
+
+function default_routes(st) {
+	let has = { '4': false, '6': false };
+	let routes = st.route;
+
+	if (type(routes) != 'array')
+		return has;
+
+	for (let r in routes) {
+		if (r == null || r.mask != 0)
+			continue;
+		if (r.target == '0.0.0.0')
+			has['4'] = true;
+		else if (r.target == '::')
+			has['6'] = true;
+	}
+
+	return has;
+}
+
+function dns_servers(st) {
+	let out = [];
+	let list = st['dns-server'];
+
+	if (type(list) == 'array')
+		for (let d in list)
+			if (type(d) == 'string' && d != '')
+				push(out, d);
+
+	return out;
+}
+
+// Turn one netifd status payload into the facts this daemon works from.
+function facts_of(st) {
+	let dev = st.l3_device;
+	if (dev == null || dev == '')
+		dev = st.device;
+
+	let routes = default_routes(st);
+
+	return {
+		up: st.up ? true : false,
+		proto: st.proto,
+		device: (dev == null || dev == '') ? null : dev,
+		has4: routes['4'],
+		has6: routes['6'],
+		dns: dns_servers(st)
+	};
+}
+
+// Which interfaces may be discovered automatically.
+//
+// Never a Hysteria transport and never its v6 children. A transport that
+// cannot connect is set up again and again, and each attempt is an ifdown
+// followed by an ifup, so an auto-discovered tunnel would announce at each
+// attempt for as long as it stayed down -- a notification storm that would
+// drown the real uplinks in the same stream. It is also the wrong question: a
+// consumer asking whether the WAN works is asking about the path the tunnel is
+// built on.
+//
+// An operator who writes an explicit uplink section for one is obeyed. The
+// storm is theirs to want, and refusing a configuration that says exactly what
+// it means would be worse than a noisy log.
+//
+// netifd names the v6 and 464XLAT children of an interface <name>_6 and
+// <name>_6_4. The longer suffix is tested first, since it ends with the shorter
+// one's shape.
+function discoverable(name, entries) {
+	if (name == 'loopback')
+		return false;
+
+	let self = entries[name];
+	if (!self || self.proto == 'hysteria')
+		return false;
+
+	let bases = [];
+	if (length(name) > 4 && substr(name, -4) == '_6_4')
+		push(bases, substr(name, 0, length(name) - 4));
+	if (length(name) > 2 && substr(name, -2) == '_6')
+		push(bases, substr(name, 0, length(name) - 2));
+
+	for (let b in bases) {
+		let parent = entries[b];
+		if (parent && parent.proto == 'hysteria')
+			return false;
+	}
+
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// Uplink records
+
+// The record of one uplink. state, pending, count, previous and since are the
+// announced state and the debounce record behind it. streak counts the
+// consecutive completed cycles that measured the current state, which is what
+// the backoff doubles on.
+function empty_matrix(fill) {
+	return {
+		global:        { http: fill, https: fill, ping: fill },
+		chinamainland: { http: fill, https: fill, ping: fill }
+	};
+}
+
+function new_uplink(name, iface) {
+	return {
+		name: name,
+		interface: iface,
+		device: null,
+		up: false,
+		has4: false,
+		has6: false,
+		dns: [],
+
+		state: cl.UNKNOWN,
+		pending: null,
+		count: 0,
+		previous: cl.UNKNOWN,
+		since: now(),
+
+		families: { '4': cl.UNKNOWN, '6': cl.UNKNOWN },
+		matrix: empty_matrix(cl.UNKNOWN),
+		reason: 'startup',
+		detail: null,
+		portal_host: null,
+
+		streak: 0,
+		cycles: 0,
+		last_probe: null,
+		last_recheck: null,
+
+		cycle: null,
+		timer: null,
+		resolved: {},
+		removed: false
+	};
+}
+
+// The published form of one uplink. since is in seconds since boot, not since
+// the epoch: see uptime().
+function uplink_doc(u) {
+	return {
+		name: u.name,
+		interface: u.interface,
+		device: u.device,
+		state: u.state,
+		previous: u.previous,
+		families: { '4': u.families['4'], '6': u.families['6'] },
+		matrix: {
+			global: {
+				http: u.matrix.global.http,
+				https: u.matrix.global.https,
+				ping: u.matrix.global.ping
+			},
+			chinamainland: {
+				http: u.matrix.chinamainland.http,
+				https: u.matrix.chinamainland.https,
+				ping: u.matrix.chinamainland.ping
+			}
+		},
+		reason: u.reason,
+		detail: u.detail,
+		portal_host: u.portal_host,
+		since: u.since,
+		age: elapsed(u.since),
+		last_probe: u.last_probe,
+		probing: u.cycle ? true : false,
+		up: u.up,
+		families_routed: { '4': u.has4, '6': u.has6 }
+	};
+}
+
+// The reason token that belongs to the rollup, for a consumer that follows the
+// rollup and needs to know why it is what it is.
+//
+// It is the reason of the first uplink whose state is the rollup's, with one
+// exception. While the rollup is unknown, an uplink whose measurement is still
+// to come takes precedence over one that cannot be measured: "cannot measure"
+// is a statement about the whole rollup only when it is true of every uplink
+// that holds the rollup at unknown. With no uplink at all the token is
+// no_uplink, which says that an uplink may still appear. When discovery is off
+// and no uplink section is in use, no uplink can appear, so the token is then
+// no_probe, which is in the "cannot measure" list.
+//
+// Defined above document(), which calls it: a function body resolves only the
+// names declared before it.
+function global_reason() {
+	let first = null;
+	let waiting = null;
+
+	for (let name in uplinks) {
+		let u = uplinks[name];
+
+		if (u.state != GLOBAL)
+			continue;
+		if (first == null)
+			first = u.reason;
+		if (GLOBAL == cl.UNKNOWN && waiting == null && !cl.cannot_measure(u.reason))
+			waiting = u.reason;
+	}
+
+	if (waiting != null)
+		return waiting;
+
+	if (first != null)
+		return first;
+
+	return (!cfg.auto && !length(cfg.uplinks)) ? 'no_probe' : 'no_uplink';
+}
+
+function document(only) {
+	let out = {};
+
+	for (let name in uplinks)
+		if (only == null || only == name)
+			out[name] = uplink_doc(uplinks[name]);
+
+	return {
+		schema: SCHEMA,
+		instance: INSTANCE,
+		generation: GENERATION,
+		global: GLOBAL,
+		global_previous: GLOBAL_PREV,
+		global_reason: global_reason(),
+		uptime: now(),
+		uplinks: out
+	};
+}
+
+function recompute_global() {
+	let states = [];
+
+	for (let name in uplinks)
+		push(states, uplinks[name].state);
+
+	return cl.fold(states);
+}
+
+// ---------------------------------------------------------------------------
+// Publishing an announcement
+//
+// The order below is the contract and it is not negotiable: every state file is
+// on disk before the first notification, event or hotplug fork leaves this
+// process. A script woken by an edge reads the state that woke it -- otherwise
+// the very first thing a correctly written consumer does, which is to read
+// /var/run/connectivity/state to find out what happened, races the writer and
+// reads the previous verdict.
+
+// The state file of one uplink, as key='value' lines.
+//
+// A key whose value is not known is left out: detail and portal_host when the
+// verdict has none, device when the interface has none, and since when the
+// time since boot could not be read. A reader that sources the file sets those
+// names to nothing first, so that a key that is absent reads as empty.
+function write_uplink_file(u) {
+	let lines = [ '# Written by connectivityd. Safe to source from a POSIX shell.' ];
+
+	function put(key, value) {
+		if (value != null)
+			push(lines, sprintf('%s=%s', key, shq(value)));
+	}
+
+	put('state', u.state);
+	put('previous', u.previous);
+	put('reason', u.reason);
+	put('detail', u.detail);
+	put('portal_host', u.portal_host);
+	put('interface', u.interface);
+	put('device', u.device);
+	put('family4', u.families['4']);
+	put('family6', u.families['6']);
+	put('global_http', u.matrix.global.http);
+	put('global_https', u.matrix.global.https);
+	put('global_ping', u.matrix.global.ping);
+	put('chinamainland_http', u.matrix.chinamainland.http);
+	put('chinamainland_https', u.matrix.chinamainland.https);
+	put('chinamainland_ping', u.matrix.chinamainland.ping);
+	put('since', u.since);
+	put('generation', GENERATION);
+	put('instance', INSTANCE);
+	push(lines, '');
+
+	write_atomic(UPLINKDIR + '/' + u.name, join('\n', lines));
+}
+
+// The three files of the rollup. Each holds one bare word and a newline,
+// because the most common consumer is a shell that asks one question, and
+// "$(cat /var/run/connectivity/state)" answers it without a parser. The
+// per-uplink files are key=value for the opposite reason: there, several
+// answers are wanted at once and sourcing the file gets all of them.
+function write_global_files() {
+	write_atomic(RUNDIR + '/state', GLOBAL + '\n');
+	write_atomic(RUNDIR + '/reason', global_reason() + '\n');
+	write_atomic(RUNDIR + '/generation', sprintf('%d\n', GENERATION));
+}
+
+// Bring the files up to date for an uplink whose reason changed while its
+// state did not, without an announcement.
+//
+// The reason in a state file is read by consumers that tell "a measurement is
+// still to come" from "this uplink cannot be measured", so a file must not
+// keep the reason of a path that has gone.
+function refresh_files(u) {
+	if (u.removed)
+		return;
+
+	write_uplink_file(u);
+	write_global_files();
+}
+
+// Write every state file again: instance, the three files of the rollup and
+// one file for each uplink. write_atomic calls this after it made the run
+// directory again, because every file that was in it is gone. The flag stops a
+// second run from inside the first one.
+restore_files = function() {
+	if (restoring)
+		return;
+
+	restoring = true;
+	log_warn(sprintf('%s was not complete and is made again; every state file is written again', RUNDIR));
+
+	try {
+		write_atomic(RUNDIR + '/instance', INSTANCE + '\n');
+		write_global_files();
+
+		for (let name in uplinks)
+			if (!uplinks[name].removed)
+				write_uplink_file(uplinks[name]);
+	}
+	catch (e) {
+		log_err(sprintf('cannot write the state files again: %s', e));
+	}
+
+	restoring = false;
+};
+
+function family_summary(u) {
+	return sprintf('4=%s,6=%s', u.families['4'], u.families['6']);
+}
+
+// Start the hotplug calls that wait, one at a time and in the order of their
+// announcements.
+//
+// One call is in flight at most, and the next one starts from the exit
+// callback of the call before it, so two announcements never run their
+// scripts side by side and a script sees them in the order in which they were
+// made. A call that cannot be started is logged and the one after it is tried.
+function next_hotplug() {
+	while (!hotplug_busy && length(hotplug_queue)) {
+		let env = shift(hotplug_queue);
+		let started = null;
+
+		try {
+			started = uloop.process(HOTPLUG_CALL, [ HOTPLUG_CLASS ], env, function(code) {
+				hotplug_busy = false;
+
+				if (code != 0)
+					log_warn(sprintf('hotplug class %s exited %s', HOTPLUG_CLASS, code == null ? 'with a status that is not known' : code));
+
+				next_hotplug();
+			});
+		}
+		catch (e) {
+			log_err(sprintf('cannot run %s: %s', HOTPLUG_CALL, e));
+		}
+
+		if (started)
+			hotplug_busy = true;
+		else
+			log_err(sprintf('%s did not start for %s (%s); that announcement reaches no hotplug script',
+					HOTPLUG_CALL, env.UPLINK, env.CONNECTIVITY));
+	}
+}
+
+// Queue one hotplug call for an announcement.
+//
+// The environment is made now, from the state at the announcement, and the
+// call runs when the calls before it have ended. A variable whose value is not
+// known is not set: DEVICE when the interface has no device, PORTAL_HOST when
+// the verdict names none.
+//
+// At most HOTPLUG_QUEUE_MAX calls wait. A script that does not return holds
+// every later call, and when the queue is full the oldest call that waits is
+// dropped and logged, so that the newest announcements are the ones that run
+// when the script returns. The state files stay current whatever the queue
+// holds.
+//
+// ACTION is always "change". REPEAT alone tells a transition from a
+// re-announcement, so that no two variables can disagree about the same fact.
+function run_hotplug(u, repeat) {
+	if (!cfg.hotplug)
+		return;
+	if (!fs.stat(HOTPLUG_CALL))
+		return;
+
+	let env = {
+		PATH: CHILD_ENV.PATH,
+		ACTION: 'change',
+		CONNECTIVITY: u.state,
+		PREVIOUS: u.previous,
+		UPLINK: u.name,
+		FAMILY: family_summary(u),
+		GLOBAL: GLOBAL,
+		GLOBAL_PREVIOUS: GLOBAL_PREV,
+		GLOBAL_REASON: global_reason(),
+		GENERATION: sprintf('%d', GENERATION),
+		INSTANCE: INSTANCE,
+		REPEAT: repeat ? '1' : '0'
+	};
+
+	if (u.device != null)
+		env.DEVICE = u.device;
+	if (u.reason != null)
+		env.REASON = u.reason;
+	if (u.portal_host != null)
+		env.PORTAL_HOST = u.portal_host;
+
+	if (length(hotplug_queue) >= HOTPLUG_QUEUE_MAX) {
+		let lost = shift(hotplug_queue);
+
+		log_err(sprintf('%d hotplug calls wait for one that has not ended; the oldest, %s (%s), is dropped',
+				HOTPLUG_QUEUE_MAX, lost.UPLINK, lost.CONNECTIVITY));
+	}
+
+	push(hotplug_queue, env);
+	next_hotplug();
+}
+
+// Publish one announcement for an uplink: the files first (see the note above
+// this section), then the ubus notification, the ubus events and the hotplug
+// call.
+//
+// notify takes no timeout argument. A notify with a timeout of 0 or more takes
+// the synchronous branch in libubus, and ubus_complete_request with a zero
+// timeout sets no timer at all, so the poll() inside it waits forever and the
+// daemon stops probing, for one subscriber that stopped reading. With no
+// timeout the call is fire-and-forget.
+//
+// The events are necessary beside the notification: procd triggers listen for
+// ubus events and cannot subscribe to an object, so a service that wants to be
+// started when the WAN comes back has no other way to hear about it. The second
+// event is sent for a transition only and is named for the uplink's new state,
+// because that is the edge that occurred. The rollup is in the payload on every
+// event, and global_changed beside it, which is what a procd trigger with a
+// condition can match on.
+function announce(u, repeat) {
+	let prev_global = GLOBAL;
+	let g = recompute_global();
+
+	if (g != GLOBAL) {
+		GLOBAL_PREV = GLOBAL;
+		GLOBAL = g;
+	}
+
+	let global_changed = (g != prev_global);
+
+	write_uplink_file(u);
+	write_global_files();
+
+	let payload = {
+		schema: SCHEMA,
+		instance: INSTANCE,
+		generation: GENERATION,
+		repeat: repeat ? true : false,
+		global: GLOBAL,
+		global_previous: GLOBAL_PREV,
+		global_reason: global_reason(),
+		global_changed: global_changed,
+		uplink: uplink_doc(u)
+	};
+
+	if (obj) {
+		try {
+			obj.notify('state', payload);
+		}
+		catch (e) {
+			log_err(sprintf('notify failed: %s', e));
+		}
+	}
+
+	if (conn) {
+		try {
+			conn.event('connectivity.change', payload);
+			if (!repeat)
+				conn.event('connectivity.' + u.state, payload);
+		}
+		catch (e) {
+			log_err(sprintf('event failed: %s', e));
+		}
+	}
+
+	run_hotplug(u, repeat);
+}
+
+// Tell subscribers that the set of uplinks changed.
+//
+// The rollup is folded again here, because it is a fold over the set and the
+// set is what moved: an uplink that leaves takes its state out of the fold. A
+// move of the rollup here is a transition, so the generation advances with it.
+function announce_reload(added, removed) {
+	let names = [];
+	for (let name in uplinks)
+		push(names, name);
+
+	let g = recompute_global();
+
+	if (g != GLOBAL) {
+		GLOBAL_PREV = GLOBAL;
+		GLOBAL = g;
+		GENERATION = GENERATION + 1;
+	}
+
+	write_global_files();
+
+	if (!obj)
+		return;
+
+	try {
+		obj.notify('reload', {
+			schema: SCHEMA,
+			instance: INSTANCE,
+			generation: GENERATION,
+			uplinks: names,
+			added: added,
+			removed: removed
+		});
+	}
+	catch (e) {
+		log_err(sprintf('reload notify failed: %s', e));
+	}
+}
+
+// One line in the log for a verdict, so that the cause of a state is still on
+// record after the state has moved on or the daemon has restarted.
+function log_verdict(u, before) {
+	let extra = '';
+
+	if (u.detail != null)
+		extra = extra + sprintf(', %s', u.detail);
+	if (u.portal_host != null)
+		extra = extra + sprintf(', portal host %s', u.portal_host);
+
+	if (before == u.state)
+		log_info(sprintf('%s: still %s, reason now %s%s', u.name, u.state, u.reason, extra));
+	else
+		log_info(sprintf('%s: %s -> %s, reason %s%s', u.name, before, u.state, u.reason, extra));
+}
+
+// Adopt a measured state, debounced, and announce what has to be announced.
+//
+// A removed uplink adopts nothing: its record is no longer in the set, and an
+// announcement for it would write its state file back after the removal
+// deleted it.
+//
+// The log carries one line per transition and one per change of reason. A
+// repeat with the same state and the same reason is not logged, which is what
+// keeps an uplink that stays limited for a day from filling the log.
+//
+// Without a transition the reason, the detail and the portal host are taken
+// from the measurement only when the measured state is the announced one. The
+// first of the two results that portal needs is held as pending and leaves all
+// three as they are, so that a reason is never published beside a state that
+// it does not belong to.
+//
+// An immediate adoption is not debounced. netifd saying an interface is down is
+// not a measurement, and a debounce would leave the document claiming an uplink
+// is full while its device does not exist. The same applies to an ifup, which
+// makes the previous verdict invalid.
+function adopt(u, state, reason, detail, portal_host, immediate) {
+	if (u.removed)
+		return false;
+
+	let before = u.state;
+	let reason_before = u.reason;
+	let rec;
+
+	if (immediate) {
+		rec = { state: state, pending: null, count: 0, changed: state != before };
+	}
+	else {
+		rec = cl.settle({ state: u.state, pending: u.pending, count: u.count }, state);
+	}
+
+	u.pending = rec.pending;
+	u.count = rec.count;
+
+	if (rec.changed) {
+		u.previous = before;
+		u.state = rec.state;
+		u.since = now();
+		u.streak = 0;
+		u.reason = reason;
+		u.detail = detail;
+		u.portal_host = portal_host;
+		GENERATION = GENERATION + 1;
+		log_verdict(u, before);
+		announce(u, false);
+		return true;
+	}
+
+	if (rec.pending != null)
+		return false;
+
+	u.reason = reason;
+	u.detail = detail;
+	u.portal_host = portal_host;
+
+	if (reason != reason_before)
+		log_verdict(u, before);
+
+	return false;
+}
+
+// ---------------------------------------------------------------------------
+// Out-of-band name resolution
+//
+// When the system resolver is reached through a tunnel and the tunnel is down,
+// a probe that used it would spend its whole budget on a resolver that it
+// cannot reach, and every uplink would report limited for a reason that has
+// nothing to do with the uplink. So the name is asked at the DNS servers that
+// netifd reports for the uplink, on a budget of its own.
+//
+// The query is addressed to the uplink's server and is not bound to the
+// uplink's device: nslookup has no option for that, so the query leaves by the
+// route that the main table has for the server's address. The probe is bound;
+// the lookup only supplies the address.
+//
+// An answer is kept for resolve_ttl seconds, and only while the uplink is
+// full. An answer learned on an uplink that is not full can be the address of
+// a captive portal that answers every query before the login, and a probe
+// sent to that address after the login would still report the portal. So the
+// cache is emptied on each interface event and after each cycle that is not
+// full, and the next cycle asks again. An entry whose age cannot be read is
+// not used. When no answer comes, curl resolves the name itself, which is
+// better than no probe.
+function resolve_cache_get(u, host, rtype) {
+	let key = host + '/' + rtype;
+	let e = u.resolved[key];
+
+	if (!e)
+		return null;
+
+	let age = elapsed(e.at);
+
+	if (age == null || age > cfg.resolve_ttl)
+		return null;
+
+	return e.addr;
+}
+
+function resolve_cache_put(u, host, rtype, addr) {
+	u.resolved[host + '/' + rtype] = { addr: addr, at: now() };
+}
+
+// Which of the uplink's resolvers to ask. The first one whose family this
+// uplink has a default route for, because a v6 resolver on a v4-only uplink is
+// a guaranteed timeout and this budget is short.
+function resolver_for(u) {
+	for (let d in u.dns) {
+		let fam = cl.family_of(d);
+		if (fam == '4' && u.has4)
+			return d;
+		if (fam == '6' && u.has6)
+			return d;
+	}
+	return null;
+}
+
+// nslookup's output, reduced to one address of the wanted family.
+//
+// Only the addresses printed after the "Name:" line are answers; the ones
+// before it describe the server that was asked. Both BusyBox and GNU nslookup
+// print them in that order, which is what makes this rule portable between
+// them. The resolver's own address is thus never returned as the answer, which
+// --resolve would give to curl as the address of the probe host.
+//
+// The text after a "#" is cut from an address. GNU nslookup appends "#53" to a
+// server address, and a port joined to an address would be passed to --resolve
+// as it is.
+function parse_nslookup(text, rtype) {
+	if (!text)
+		return null;
+
+	let seen_name = false;
+
+	for (let line in split(text, '\n')) {
+		let l = trim(line);
+
+		if (lc(substr(l, 0, 5)) == 'name:') {
+			seen_name = true;
+			continue;
+		}
+
+		if (!seen_name)
+			continue;
+
+		if (lc(substr(l, 0, 8)) != 'address:')
+			continue;
+
+		let v = trim(substr(l, 8));
+		let hash = index(v, '#');
+		if (hash >= 0)
+			v = substr(v, 0, hash);
+		v = trim(v);
+
+		if (v == '')
+			continue;
+
+		if (rtype == 'AAAA') {
+			if (index(v, ':') >= 0 && match(v, /^[0-9A-Fa-f:.]+$/))
+				return v;
+		}
+		else {
+			if (match(v, /^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$/))
+				return v;
+		}
+	}
+
+	return null;
+}
+
+// Whether a cycle is still the one its uplink is running.
+//
+// A cycle stops being current when its uplink goes down, changes device or
+// routes, or is removed, and when the watchdog closes it. Its children cannot
+// be killed from here, so they run to their own time limit and their exit
+// callbacks still arrive; each callback asks this before it touches the uplink.
+// The serial is compared rather than the record, because a new cycle on the
+// same uplink is a different measurement on what may be a different path.
+function cycle_live(u, cyc) {
+	return !u.removed && u.cycle != null && u.cycle.serial == cyc.serial;
+}
+
+// Resolve one host for one uplink, then call done(addr_or_null).
+//
+// While the cycle is current, done is called exactly once, on every path
+// including every failure, because it is what continues the probe cycle. A path
+// that forgets it leaves the cycle to the watchdog, which costs the whole cycle
+// budget. When the cycle is no longer current the exit callback removes its
+// file and stops: there is nothing left to continue, and an address learned
+// through a path that has gone must not enter the cache.
+//
+// The time limit is given to nslookup itself, as -timeout and -retry, and to
+// the timeout applet as well where there is one. BusyBox builds nslookup by
+// default and does not build the timeout applet by default, so the applet
+// alone would leave the stock image with no limit at all. BusyBox reads
+// -timeout as the total for the query and -retry as the number of
+// transmissions inside it, so two transmissions cost no extra time.
+//
+// With no resolver of a family that the uplink can reach, done(null) lets curl
+// resolve the name itself, so the probe still runs and a system resolver that
+// does not answer costs one timeout.
+//
+// The output file is removed before the run. curl and nslookup both leave an
+// output file untouched when they fail early, so a file left from the previous
+// cycle would be read back as the answer of this cycle: a confident wrong
+// answer in place of a missing one.
+//
+// Each value is a positional parameter of the shell script and is not text
+// inside it. Hostnames and resolver addresses come from UCI and from netifd, so
+// no shell metacharacter from them reaches the command line.
+//
+// The exit code is not read. A resolver killed by the timeout applet exits 124
+// and can have printed a complete answer first, and BusyBox and GNU nslookup do
+// not agree on what they return for a partial one. The parser is the whole
+// test: it needs a Name: line followed by an Address: line of the right family,
+// which a failed lookup does not produce.
+//
+// A process that could not be started has no exit callback, so that path calls
+// done(null) itself.
+function resolve(u, cyc, host, rtype, done) {
+	if (!cfg.resolve || !NSLOOKUP) {
+		done(null);
+		return;
+	}
+
+	let cached = resolve_cache_get(u, host, rtype);
+	if (cached != null) {
+		done(cached);
+		return;
+	}
+
+	let server = resolver_for(u);
+	if (server == null) {
+		done(null);
+		return;
+	}
+
+	let out = sprintf('%s/%s.%d.dns', PROBEDIR, u.name, cyc.serial);
+	fs.unlink(out);
+
+	let budget = sprintf('%d', cfg.resolve_timeout);
+	let script, args;
+
+	if (TIMEOUT_BIN) {
+		script = 'exec "$1" -k 1 "$2" "$3" -type="$4" -timeout="$2" -retry=2 "$5" "$6" > "$7" 2>&1';
+		args = [ '-c', script, 'connectivity-resolve',
+			 TIMEOUT_BIN, budget, NSLOOKUP, rtype, host, server, out ];
+	}
+	else {
+		script = 'exec "$1" -type="$2" -timeout="$3" -retry=2 "$4" "$5" > "$6" 2>&1';
+		args = [ '-c', script, 'connectivity-resolve', NSLOOKUP, rtype, budget, host, server, out ];
+	}
+
+	let started = null;
+
+	try {
+		started = uloop.process('/bin/sh', args, CHILD_ENV, function(code) {
+			let addr = null;
+
+			try {
+				addr = parse_nslookup(fs.readfile(out, 8192), rtype);
+			}
+			catch (e) {
+				log_err(sprintf('%s: cannot read the resolver output: %s', u.name, e));
+			}
+
+			fs.unlink(out);
+
+			if (!cycle_live(u, cyc))
+				return;
+
+			if (addr != null)
+				resolve_cache_put(u, host, rtype, addr);
+
+			done(addr);
+		});
+	}
+	catch (e) {
+		log_err(sprintf('%s: cannot run the resolver: %s', u.name, e));
+	}
+
+	if (!started)
+		done(null);
+}
+
+// ---------------------------------------------------------------------------
+// Probing
+
+// uloop hands its own process callback the raw status from waitpid and ucode
+// normalises it to an exit code. Normalising again is defensive rather than
+// redundant: a raw 32512 read as an exit code is not 127, so "curl is missing"
+// would be filed under "some other failure" and reported as limited -- the one
+// classification that must never come from a local fault.
+//
+// A value that is absent or negative is not an exit code. It is passed on as
+// null, and the classifier reports a result with no exit code as one that
+// could not be measured.
+function exit_code(v) {
+	if (v == null)
+		return null;
+
+	let c = int(v);
+
+	if (c < 0)
+		return null;
+	if (c > 255)
+		return (c >> 8) & 255;
+
+	return c;
+}
+
+// The temporary files of one probe. The cycle serial is part of each name,
+// because a cycle that was abandoned leaves a child running, and that child
+// must not write into the files that the next cycle on the same uplink reads.
+function probe_files(u, cyc) {
+	let stem = sprintf('%s/%s.%d', PROBEDIR, u.name, cyc.serial);
+
+	return {
+		body: stem + '.body',
+		head: stem + '.head',
+		meta: stem + '.meta'
+	};
+}
+
+function remove_probe_files(f) {
+	fs.unlink(f.body);
+	fs.unlink(f.head);
+	fs.unlink(f.meta);
+}
+
+// The Location header of the response, for a portal that redirected. Only the
+// first one: without --location there is exactly one response in the file.
+function header_location(text) {
+	if (!text)
+		return null;
+
+	for (let line in split(text, '\n')) {
+		if (lc(substr(line, 0, 9)) == 'location:')
+			return trim(substr(line, 9));
+	}
+
+	return null;
+}
+
+// Which record type to ask the uplink's resolver for.
+//
+// A probe that pins a family asks for that family. A probe that does not pin
+// one asks for an A record, except on an uplink that has only a v6 default
+// route: an IPv4 address handed to curl there has no route to be reached over,
+// so the probe would report a connect failure on a link that works.
+function record_type(u, spec) {
+	if (spec.family == '6')
+		return 'AAAA';
+	if (spec.family == 'any' && u.has6 && !u.has4)
+		return 'AAAA';
+	return 'A';
+}
+
+// Run one probe of one cycle, then call done(result).
+//
+// While the cycle is current, done is called exactly once. A probe that
+// belongs to a cycle which is no longer current removes its files and stops,
+// in the resolver's callback and in curl's.
+//
+// The curl command line:
+//   - Each dynamic value is "$N" in the script and the Nth positional
+//     parameter of the shell, so nothing from the configuration becomes
+//     executable text. CURLBIN goes through the environment, so that the script
+//     text reads as a command and a ps listing shows what ran.
+//   - --globoff: a URL is an operator string, and curl reads [ ] and { } in it
+//     as a glob range, which a URL with a literal IPv6 address contains.
+//   - --noproxy: see CHILD_ENV.
+//   - --max-redirs 0: one request. A followed redirect would turn a portal's
+//     302 into the answer of its login page, and the 302 is the evidence.
+//   - --interface is the binding, and the correctness argument for this
+//     package. Without it a probe measures whatever the main routing table
+//     says, and once a tunnel is up that is the tunnel: every uplink reports
+//     the tunnel's connectivity, and anything that gates the tunnel on the
+//     answer asks the tunnel whether it should exist. "if!" makes curl read
+//     the value as an interface name; without it curl first tries the value as
+//     a host name or address, and a device called "wan" on a network whose DNS
+//     suffix resolves that name is a bind to the address of another host. This
+//     option is why the package depends on curl: uclient-fetch has neither
+//     --interface nor --bind-address.
+//   - --max-filesize: a portal's login page can be a megabyte of JavaScript,
+//     and none of it is read. The cap is well above every legitimate probe
+//     body, all of which are under thirty bytes.
+//   - --resolve: a literal v6 address is put in brackets, or its colons are
+//     read as the field separators of host:port:addr.
+//   - --write-out goes to stdout, and stdout is redirected into the meta file,
+//     because uloop.process cannot capture the output of a child. This is the
+//     only reason for the shell.
+//
+// The body is read up to a limit, because a portal page is untrusted input and
+// no more of it is necessary than the longest expected string.
+//
+// A probe that did not start has no exit callback, so that path gives a result
+// itself. The exit is 2 and not 127, because curl exists and the fork failed;
+// 2 is in the fail-open group, which is where a local resource failure belongs.
+function run_probe(u, cyc, spec, done) {
+	if (!CURL) {
+		done({ exit: 127, status: null, remote_ip: null, body: null, location: null });
+		return;
+	}
+
+	let f = probe_files(u, cyc);
+	remove_probe_files(f);
+
+	let host = spec.parsed.host;
+	let rtype = record_type(u, spec);
+
+	resolve(u, cyc, host, rtype, function(addr) {
+		let vals = [];
+		let toks = [ 'exec', '"$CURLBIN"' ];
+
+		function arg(v) {
+			push(vals, '' + v);
+			return sprintf('"$%d"', length(vals));
+		}
+
+		push(toks, '--silent');
+		push(toks, '--globoff');
+		push(toks, '--noproxy', "'*'");
+		push(toks, '--max-redirs', '0');
+
+		if (spec.family == '4')
+			push(toks, '-4');
+		else if (spec.family == '6')
+			push(toks, '-6');
+
+		push(toks, '--interface', arg('if!' + u.device));
+
+		push(toks, '--connect-timeout', arg(sprintf('%d', cfg.connect_timeout)));
+		push(toks, '--max-time', arg(sprintf('%d', cfg.timeout)));
+		push(toks, '--max-filesize', '65536');
+		push(toks, '--user-agent', arg('connectivityd/1 (OpenWrt)'));
+
+		if (addr != null) {
+			let a = (index(addr, ':') >= 0) ? ('[' + addr + ']') : addr;
+			push(toks, '--resolve', arg(sprintf('%s:%d:%s', host, spec.parsed.port, a)));
+		}
+
+		push(toks, '--output', arg(f.body));
+		push(toks, '--dump-header', arg(f.head));
+		push(toks, '--write-out', "'%{http_code} %{remote_ip}'");
+		push(toks, arg(spec.url));
+
+		let script = join(' ', toks) + ' > ' + arg(f.meta) + ' 2>/dev/null';
+		let args = [ '-c', script, 'connectivity-probe' ];
+
+		for (let v in vals)
+			push(args, v);
+
+		let env = { PATH: CHILD_ENV.PATH, CURLBIN: CURL };
+
+		let started = null;
+
+		try {
+			started = uloop.process('/bin/sh', args, env, function(code) {
+				let result;
+
+				try {
+					let ec = exit_code(code);
+					let meta = fs.readfile(f.meta, 256);
+					let status = null, remote = null;
+
+					if (meta) {
+						let parts = split(trim(meta), ' ');
+						if (length(parts) > 0 && match(parts[0], /^[0-9]{3}$/))
+							status = int(parts[0], 10);
+						if (length(parts) > 1 && parts[1] != '')
+							remote = parts[1];
+					}
+
+					result = {
+						exit: ec,
+						status: status,
+						remote_ip: remote,
+						body: fs.readfile(f.body, 4096),
+						location: header_location(fs.readfile(f.head, 4096))
+					};
+				}
+				catch (e) {
+					log_err(sprintf('%s: cannot read the result of probe %s: %s', u.name, spec.name, e));
+					result = { exit: 2, status: null, remote_ip: null, body: null, location: null };
+				}
+
+				remove_probe_files(f);
+
+				if (!cycle_live(u, cyc))
+					return;
+
+				done(result);
+			});
+		}
+		catch (e) {
+			log_err(sprintf('%s: cannot run curl: %s', u.name, e));
+		}
+
+		if (!started)
+			done({ exit: 2, status: null, remote_ip: null, body: null, location: null });
+	});
+}
+
+// ---------------------------------------------------------------------------
+// One measurement cycle
+
+// The verdict of one cycle: the fold of its results, one state for each family,
+// and the reason.
+//
+// The states by family let a consumer tell an uplink behind a CLAT where v6
+// works and v4 does not from one where both work. The rollup alone would tell a
+// consumer that speaks only v4 that all is well when nothing it does can work.
+//
+// A family with no default route is none and not unknown: unknown means that
+// no measurement was made, and here the cause is known.
+//
+// The reason is that of the result that decided the fold, so that a document
+// that reports portal also carries the evidence for it.
+function is_ip_literal(s) {
+	if (!s)
+		return false;
+	if (index(s, ':') >= 0)
+		return match(s, /^[0-9A-Fa-f:.]+$/) ? true : false;
+	return match(s, /^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$/) ? true : false;
+}
+
+// Run one ICMP ping probe bound to u.device, then call done(result).
+function run_ping_probe(u, cyc, spec, done) {
+	if (!PING) {
+		done({ exit: 127, remote_ip: null });
+		return;
+	}
+
+	function exec_ping(target) {
+		if (!target) {
+			done({ exit: 1, remote_ip: null });
+			return;
+		}
+
+		if (cl.is_private_ip(target)) {
+			done({ exit: 0, remote_ip: target });
+			return;
+		}
+
+		let fam = cl.family_of(target);
+		let vals = [];
+		let toks = [ 'exec', '"$PINGBIN"' ];
+
+		function arg(v) {
+			push(vals, '' + v);
+			return sprintf('"$%d"', length(vals));
+		}
+
+		if (fam == '6')
+			push(toks, '-6');
+		else if (fam == '4')
+			push(toks, '-4');
+
+		push(toks, '-I', arg(u.device));
+		push(toks, '-c', '1');
+		push(toks, '-W', arg(sprintf('%d', cfg.ping_timeout)));
+		push(toks, arg(target));
+
+		let script = join(' ', toks) + ' >/dev/null 2>&1';
+		let args = [ '-c', script, 'connectivity-ping' ];
+		for (let v in vals)
+			push(args, v);
+
+		let env = { PATH: CHILD_ENV.PATH, PINGBIN: PING };
+		let started = null;
+
+		try {
+			started = uloop.process('/bin/sh', args, env, function(code) {
+				if (!cycle_live(u, cyc))
+					return;
+				done({ exit: exit_code(code), remote_ip: target });
+			});
+		}
+		catch (e) {
+			log_err(sprintf('%s: cannot run ping: %s', u.name, e));
+		}
+
+		if (!started)
+			done({ exit: 255, remote_ip: target });
+	}
+
+	if (is_ip_literal(spec.host)) {
+		exec_ping(spec.host);
+		return;
+	}
+
+	let rtype = record_type(u, spec);
+	resolve(u, cyc, spec.host, rtype, function(addr) {
+		exec_ping(addr != null ? addr : spec.host);
+	});
+}
+
+function cycle_verdict(u, cyc) {
+	let sum = cl.summarize_matrix(cyc.results);
+
+	let fam = { '4': cl.UNKNOWN, '6': cl.UNKNOWN };
+
+	for (let f in [ '4', '6' ]) {
+		let f_results = [];
+		for (let r in cyc.results)
+			if (r.family == f)
+				push(f_results, r);
+		if (length(f_results))
+			fam[f] = cl.summarize_matrix(f_results).state;
+	}
+
+	if (!u.has4)
+		fam['4'] = cl.NONE;
+	if (!u.has6)
+		fam['6'] = cl.NONE;
+
+	return {
+		state: sum.state,
+		families: fam,
+		matrix: sum.matrix,
+		reason: sum.reason,
+		detail: sum.detail,
+		portal_host: sum.portal_host
+	};
+}
+
+// Fold a finished cycle into the uplink and announce what has to be announced.
+//
+// A cycle that is not full empties the resolver cache of the uplink, so that
+// the next cycle asks the resolver again: see resolve_cache_get. A cycle that
+// announces nothing, which is a cycle on an uplink that stays full, still
+// writes the files, so that each completed cycle leaves them current.
+//
+// A completed cycle on an uplink that is not full is announced also when
+// nothing changed. A consumer that watches a portal wants to know that it is
+// still a portal and when that was last measured; without the repeat, the only
+// way to tell a stale document from a current one is to poll status. An uplink
+// that is full says nothing until it stops being full, which keeps a healthy
+// router quiet.
+function settle_cycle(u, cyc) {
+	let v = cycle_verdict(u, cyc);
+	let before = u.state;
+
+	if (v.state != cl.FULL)
+		u.resolved = {};
+
+	u.families = v.families;
+	u.matrix = v.matrix;
+
+	let changed = adopt(u, v.state, v.reason, v.detail, v.portal_host, false);
+
+	if (!changed) {
+		if (v.state == before)
+			u.streak = u.streak + 1;
+		else
+			u.streak = 0;
+
+		if (u.state != cl.FULL)
+			announce(u, true);
+		else
+			refresh_files(u);
+	}
+}
+
+// Close the cycle in flight and schedule the next one.
+//
+// The next timer is armed whatever happens while the verdict is folded and
+// announced. An exception there would otherwise leave the uplink with no cycle
+// and no timer, which is an uplink that is never measured again.
+function finish_cycle(u) {
+	let cyc = u.cycle;
+	u.cycle = null;
+	u.last_probe = now();
+	u.cycles = u.cycles + 1;
+
+	try {
+		settle_cycle(u, cyc);
+	}
+	catch (e) {
+		log_err(sprintf('%s: cannot publish the result of a cycle: %s', u.name, e));
+	}
+
+	arm(u);
+}
+
+// Run the next probe of the cycle in flight, or finish the cycle when no probe
+// is left.
+//
+// A probe that cannot add to the answer is skipped: one for a family with no
+// route, and one for a family that is already full in this cycle. When v4 is
+// full, another v4 probe cannot change the fold, and the probe that is not sent
+// is one that the vendor does not see.
+//
+// The next probe starts from the callback of the one before it and never from
+// a timer. That gives at most one curl in flight for each cycle without a lock.
+// An uplink has one current cycle; a cycle that was abandoned can still have
+// its last child running beside it, and the result of that child is discarded.
+step_cycle = function(u) {
+	let cyc = u.cycle;
+
+	if (!cyc)
+		return;
+
+	while (cyc.next < length(cyc.queue)) {
+		let spec = cyc.queue[cyc.next];
+		cyc.next = cyc.next + 1;
+
+		if (spec.family == '4' && !u.has4)
+			continue;
+		if (spec.family == '6' && !u.has6)
+			continue;
+
+		let ckey = spec.scope + '/' + spec.type;
+		let f4 = cyc.cell_full[ckey + '/4'];
+		let f6 = cyc.cell_full[ckey + '/6'];
+
+		if (spec.family == '4' && f4)
+			continue;
+		if (spec.family == '6' && f6)
+			continue;
+		if (spec.family == 'any' && (!u.has4 || f4) && (!u.has6 || f6))
+			continue;
+
+		function on_done(result) {
+			let verdict;
+
+			try {
+				verdict = (spec.type == 'ping')
+					? cl.classify_ping(spec, result)
+					: cl.classify(spec, result);
+			}
+			catch (e) {
+				log_err(sprintf('%s: cannot classify the result of probe %s: %s', u.name, spec.name, e));
+				verdict = {
+					probe: spec.name,
+					scope: spec.scope,
+					kind: spec.type,
+					state: cl.UNKNOWN,
+					reason: 'probe_broken',
+					family: null,
+					portal_host: null,
+					detail: 'the result could not be classified'
+				};
+			}
+
+			push(cyc.results, verdict);
+
+			if (verdict.state == cl.FULL && verdict.family != null)
+				cyc.cell_full[ckey + '/' + verdict.family] = true;
+
+			step_cycle(u);
+		}
+
+		if (spec.type == 'ping')
+			run_ping_probe(u, cyc, spec, on_done);
+		else
+			run_probe(u, cyc, spec, on_done);
+
+		return;
+	}
+
+	finish_cycle(u);
+};
+
+// Set the uplink's one timer, creating it when the uplink has none.
+function set_timer(u, ms) {
+	if (u.timer)
+		u.timer.set(ms);
+	else
+		u.timer = uloop.timer(ms, function() { on_timer(u); });
+}
+
+// Stop the uplink's timer and drop the reference to it.
+//
+// cancel() releases the callback of a uloop timer, and set() on that timer
+// does not bring the callback back: the timer would expire and call nothing.
+// With the reference gone, set_timer makes a new timer the next time one is
+// wanted.
+function stop_timer(u) {
+	if (!u.timer)
+		return;
+
+	u.timer.cancel();
+	u.timer = null;
+}
+
+// The longest a cycle may stay in flight, in seconds.
+//
+// Every probe has its own limits -- curl's --max-time, and the resolver's
+// budget plus the one-second kill delay of the timeout applet -- so a cycle
+// that outlasts the sum of them, with two seconds of slack per step for the
+// forks and ten for the whole, is not slow: its callback is not going to
+// arrive.
+function cycle_budget() {
+	let per = cfg.timeout + 2;
+
+	if (cfg.resolve && NSLOOKUP)
+		per = per + cfg.resolve_timeout + 1 + 2;
+
+	return length(probes) * per + 10;
+}
+
+// Close a cycle that did not finish inside its budget.
+//
+// The cycle is finished with what it has, plus one result that says a probe
+// stalled, so that the ordinary path publishes it: an earlier success in the
+// same cycle still carries the uplink, and with none the uplink is published
+// as unknown with the reason probe_stalled, which tells a consumer that this
+// daemon could not measure. Closing the cycle is also what lets the next one
+// start; a child that is still running is ignored when it exits, because its
+// cycle is no longer the current one.
+function stall_cycle(u, age) {
+	let cyc = u.cycle;
+
+	log_warn(sprintf('%s: a probe cycle did not finish in %d seconds and was closed', u.name, age));
+
+	push(cyc.results, {
+		probe: null,
+		state: cl.UNKNOWN,
+		reason: 'probe_stalled',
+		family: null,
+		portal_host: null,
+		detail: sprintf('no result after %d seconds', age)
+	});
+
+	finish_cycle(u);
+}
+
+// Publish an uplink that is up and routed and for which no probe is
+// configured.
+//
+// It is published as unknown with the reason no_probe, once, so that the state
+// file and the hotplug class carry the fact that nothing will be measured. A
+// second call for the same uplink finds the reason already set and says
+// nothing.
+function publish_no_probe(u) {
+	let told = (u.state == cl.UNKNOWN && u.reason == 'no_probe');
+
+	u.families = {
+		'4': u.has4 ? cl.UNKNOWN : cl.NONE,
+		'6': u.has6 ? cl.UNKNOWN : cl.NONE
+	};
+
+	if (!adopt(u, cl.UNKNOWN, 'no_probe', null, null, true) && !told)
+		announce(u, true);
+}
+
+// Start a cycle on an uplink, unless one is in flight or there is nothing to
+// probe. Returns true when a cycle started.
+//
+// A one-second timer runs beside every cycle. It is what looks at the age of
+// the cycle, so a cycle whose callback never arrives is found by the watchdog
+// in on_timer and not left in flight for ever. When the cycle finishes, arm()
+// replaces it with the timer for the next one.
+//
+// With no probe configured the uplink has no timer. The probe list changes only
+// with the configuration, which is a restart, so a timer could find nothing
+// new. The warning is logged once at load.
+function start_cycle(u) {
+	if (u.removed || u.cycle)
+		return false;
+
+	if (!u.up || u.device == null) {
+		u.families = { '4': cl.NONE, '6': cl.NONE };
+		u.matrix = empty_matrix(cl.NONE);
+		adopt(u, cl.NONE, u.device == null ? 'no_device' : 'interface_down', null, null, true);
+		arm(u);
+		return false;
+	}
+
+	if (!u.has4 && !u.has6) {
+		u.families = { '4': cl.NONE, '6': cl.NONE };
+		u.matrix = empty_matrix(cl.NONE);
+		adopt(u, cl.NONE, 'no_default_route', null, null, true);
+		arm(u);
+		return false;
+	}
+
+	if (!length(probes)) {
+		stop_timer(u);
+		publish_no_probe(u);
+		return false;
+	}
+
+	CYCLE_SERIAL = CYCLE_SERIAL + 1;
+
+	u.cycle = {
+		serial: CYCLE_SERIAL,
+		queue: probes,
+		next: 0,
+		results: [],
+		cell_full: {},
+		started: now()
+	};
+
+	set_timer(u, 1000);
+	step_cycle(u);
+	return true;
+}
+
+// Set the timer for the next cycle of an uplink.
+//
+// A debounce in progress schedules on the state that waits for confirmation,
+// not on the announced one. The two-result rule for portal depends on this. An
+// uplink at full is on the interval_full heartbeat. It measures one portal
+// result, which the debounce holds as pending while the announced state stays,
+// so a schedule on the announced state would put the confirming probe one
+// heartbeat away. A schedule on the pending state puts it interval_portal
+// away, which is what the cadence table gives a portal.
+//
+// The streak counts as zero with it: a state that is not adopted has not
+// persisted, so it has nothing to back off from.
+//
+// A pending state whose cadence is "no timer" takes interval_unknown, or the
+// confirmation would never arrive. Only portal needs two results and portal has
+// a timer, so the rule guards a second debounced state: without it such an
+// uplink would stop probing with no message.
+arm = function(u) {
+	if (u.removed)
+		return;
+
+	let target = u.pending ? u.pending : u.state;
+	let secs = cl.interval_for(target, u.pending ? 0 : u.streak, cfg);
+
+	if (u.pending && secs <= 0)
+		secs = cfg.interval_unknown;
+
+	let up = uptime();
+	let ms = cl.jitter(secs, up == null ? null : up.cs);
+
+	if (ms <= 0) {
+		stop_timer(u);
+		return;
+	}
+
+	set_timer(u, ms);
+};
+
+// The timer of an uplink: start a cycle, or look at the one in flight.
+//
+// A cycle whose start time could not be read takes the first time that can be
+// read, so that the watchdog has an age to compare with the budget.
+//
+// A cycle in flight has not finished, which is the usual case on a stalled
+// uplink. The timer is set again for one second and no second cycle starts: two
+// curls on one uplink would both measure a link that is too slow to answer the
+// first. A cycle that is older than its budget is not slow, and is closed.
+on_timer = function(u) {
+	if (u.removed)
+		return;
+
+	if (u.cycle) {
+		if (u.cycle.started == null)
+			u.cycle.started = now();
+
+		let age = elapsed(u.cycle.started);
+
+		if (age != null && age > cycle_budget())
+			stall_cycle(u, age);
+		else
+			set_timer(u, 1000);
+		return;
+	}
+
+	start_cycle(u);
+};
+
+// ---------------------------------------------------------------------------
+// Reacting to netifd
+
+// Take the facts that netifd reports for an uplink and act on what moved.
+//
+// An uplink that is not up or has no device is none: with the reason no_device
+// when it has no device, and interface_down when it has one, which is the rule
+// of start_cycle too. Where the state does not move, the files are still
+// written, so that they carry the reason that the document carries.
+//
+// The down state is announced without debounce. netifd is the authority on
+// whether an interface is up, and a document that still claims full after that
+// is false for each reader in that interval.
+//
+// An uplink that came up, changed device or changed routes goes to unknown. The
+// old verdict described a path that is gone: an uplink that was behind a portal
+// before a reconnect must not read as portal afterwards, because portal is the
+// state that a consumer is most likely to act on. The reason tells the three
+// causes apart, because they read differently in a log: an interface that came
+// up, an interface whose device was replaced, and an interface that gained or
+// lost a default route. The resolver cache is emptied with it, because its
+// entries were learned through the old path, and the cycle in flight is
+// dropped, because it measured that path; its children finish on their own and
+// are ignored. The new path is measured at once, because the party that brought
+// the uplink up waits for the answer.
+function apply_facts(u, f) {
+	let was_up = u.up;
+	let dev_changed = (u.device != f.device);
+	let routes_changed = (u.has4 != f.has4 || u.has6 != f.has6);
+
+	u.up = f.up;
+	u.device = f.device;
+	u.has4 = f.has4;
+	u.has6 = f.has6;
+	u.dns = f.dns;
+
+	if (!f.up || f.device == null) {
+		u.cycle = null;
+		u.families = { '4': cl.NONE, '6': cl.NONE };
+		u.matrix = empty_matrix(cl.NONE);
+		u.streak = 0;
+		if (!adopt(u, cl.NONE, f.device == null ? 'no_device' : 'interface_down', null, null, true))
+			refresh_files(u);
+		stop_timer(u);
+		return;
+	}
+
+	if (!was_up || dev_changed || routes_changed) {
+		u.cycle = null;
+		u.resolved = {};
+		u.streak = 0;
+		u.families = { '4': cl.UNKNOWN, '6': cl.UNKNOWN };
+		u.matrix = empty_matrix(cl.UNKNOWN);
+		if (!adopt(u, cl.UNKNOWN,
+			   !was_up ? 'interface_up' : (dev_changed ? 'device_changed' : 'route_changed'),
+			   null, null, true))
+			refresh_files(u);
+		start_cycle(u);
+	}
+	else if (!u.timer) {
+		arm(u);
+	}
+}
+
+// The reason for the last announcement of an uplink that leaves the set, from
+// the facts of its interface in the dump: no_device when the interface is not
+// in the dump or has no device, interface_down when it is not up, and
+// no_default_route when it is up with no default route. Null when none of the
+// three is true, and the uplink then leaves with no last announcement.
+//
+// An uplink that leaves while its state is not none is announced as none with
+// this reason before its file is removed, so that the generation, the events
+// and the hotplug class carry its last word.
+function leaving_reason(f) {
+	if (!f || f.device == null)
+		return 'no_device';
+	if (!f.up)
+		return 'interface_down';
+	if (!f.has4 && !f.has6)
+		return 'no_default_route';
+
+	return null;
+}
+
+// Bring the set of uplinks in line with one dump of netifd, then apply the
+// facts of each uplink.
+//
+// The wanted set is the explicit sections when there are any, and discovery
+// when there are none, and never a merge: an operator who writes a list has
+// said which uplinks matter.
+//
+// The set is built again as a new object. Keys are not deleted from the object
+// that the loop iterates, because the result of that depends on how the
+// interpreter implements its iterator.
+//
+// An uplink that leaves is marked as removed before its file is removed, and
+// its cycle in flight is dropped. A child of that cycle still runs and its
+// callback still arrives; the mark stops it from announcing an uplink that is
+// gone and from writing the file back. The file goes with the uplink, so that
+// a consumer that reads /var/run/connectivity/uplink/<name> does not get the
+// last verdict of an interface that does not exist.
+//
+// A configured uplink that is not in the dump has no interface yet, or its
+// name is wrong. In both cases there is no device to bind to, and it gets the
+// facts of an interface that is down.
+//
+// A new uplink needs nothing more than apply_facts, which sees it come up,
+// writes its file and starts its first cycle at once.
+function apply_dump(res) {
+	let list = res ? res.interface : null;
+
+	if (type(list) != 'array') {
+		log_warn('network.interface dump returned nothing usable');
+		return;
+	}
+
+	let entries = {};
+	for (let st in list)
+		if (st && type(st.interface) == 'string')
+			entries[st.interface] = facts_of(st);
+
+	let wanted = {};
+
+	if (length(cfg.uplinks)) {
+		for (let s in cfg.uplinks)
+			wanted[s.name] = s.interface;
+	}
+	else if (cfg.auto) {
+		for (let name in entries) {
+			let f = entries[name];
+			if (!f.up || f.device == null)
+				continue;
+			if (!f.has4 && !f.has6)
+				continue;
+			if (!discoverable(name, entries))
+				continue;
+			if (!valid_name(name))
+				continue;
+			wanted[name] = name;
+		}
+	}
+
+	let added = [], removed = [];
+
+	for (let name in wanted) {
+		if (!uplinks[name]) {
+			uplinks[name] = new_uplink(name, wanted[name]);
+			push(added, name);
+		}
+		uplinks[name].interface = wanted[name];
+	}
+
+	let kept = {};
+
+	for (let name in uplinks) {
+		if (exists(wanted, name)) {
+			kept[name] = uplinks[name];
+			continue;
+		}
+
+		let u = uplinks[name];
+		let f = entries[u.interface];
+		let last = (u.state == cl.NONE) ? null : leaving_reason(f);
+
+		u.cycle = null;
+
+		if (last != null) {
+			u.up = f ? f.up : false;
+			u.device = f ? f.device : null;
+			u.has4 = f ? f.has4 : false;
+			u.has6 = f ? f.has6 : false;
+			u.families = { '4': cl.NONE, '6': cl.NONE };
+			adopt(u, cl.NONE, last, null, null, true);
+		}
+
+		u.removed = true;
+		stop_timer(u);
+		fs.unlink(UPLINKDIR + '/' + name);
+		push(removed, name);
+	}
+
+	uplinks = kept;
+
+	for (let name in uplinks) {
+		let u = uplinks[name];
+		let f = entries[u.interface];
+
+		if (!f) {
+			apply_facts(u, { up: false, proto: null, device: null, has4: false, has6: false, dns: [] });
+			continue;
+		}
+
+		apply_facts(u, f);
+	}
+
+	if (length(added) || length(removed)) {
+		log_info(sprintf('uplinks: %d known (+%d -%d)', length(keys(uplinks)), length(added), length(removed)));
+		announce_reload(added, removed);
+	}
+}
+
+// Stop the timer that retries netifd and drop the reference to it, for the
+// reason given at stop_timer: a cancelled uloop timer cannot be set again.
+function stop_resub() {
+	if (resub_timer) {
+		resub_timer.cancel();
+		resub_timer = null;
+	}
+
+	resub_delay = 0;
+}
+
+// Ask netifd for the interface list and act on the answer.
+//
+// A request that cannot be made and a request that ends with no answer are the
+// same event: netifd is not there. Each one starts retry_netifd, unless its
+// timer runs already, so that the list is asked for again with a back-off. An
+// answer is what stops the retry.
+//
+// The request is deferred. A synchronous call made after uloop.run() has
+// started blocks the loop until the answer, and netifd is the process most
+// likely to be busy at the moment an interface event arrives.
+//
+// A dump that answered is the only reliable evidence that netifd is back. A
+// subscribe() that reports success is not: it answers about the request, not
+// about whether an object exists to attach to.
+function refresh_now() {
+	if (refresh_inflight)
+		return;
+
+	let req = null;
+	let answered = false;
+
+	try {
+		req = conn.defer('network.interface', 'dump', {}, function(code, res) {
+			answered = true;
+			refresh_inflight = null;
+			if (res) {
+				stop_resub();
+				apply_dump(res);
+			}
+			else {
+				log_warn(sprintf('network.interface dump failed (%s)', code == null ? 'unknown' : code));
+				if (!resub_timer)
+					retry_netifd();
+			}
+
+			if (refresh_again) {
+				refresh_again = false;
+				refresh_soon();
+			}
+		});
+	}
+	catch (e) {
+		log_err(sprintf('cannot ask netifd for the interface list: %s', e));
+	}
+
+	if (answered)
+		return;
+
+	refresh_inflight = req;
+
+	if (!req && !resub_timer) {
+		let why = ubus.error();
+
+		if (why == null)
+			log_warn('the request to netifd for the interface list was not sent; it is sent again with a back-off');
+		else
+			log_warn(sprintf('the request to netifd for the interface list was not sent (%s); it is sent again with a back-off', why));
+
+		retry_netifd();
+	}
+}
+
+refresh_soon = function() {
+	if (refresh_inflight) {
+		refresh_again = true;
+		return;
+	}
+
+	if (refresh_timer)
+		refresh_timer.set(REFRESH_DEBOUNCE_MS);
+	else
+		refresh_timer = uloop.timer(REFRESH_DEBOUNCE_MS, function() { refresh_now(); });
+};
+
+// Re-attach to netifd, with a backoff, until a dump answers.
+//
+// A subscription does not necessarily survive the object it was made to. netifd
+// restarting -- or simply starting after this daemon -- registers a new object
+// id, and only a libubus built with the new-object callback re-attaches a
+// subscriber to it by pattern. On a build without it the subscription is
+// silently dead from then on: the daemon keeps running, keeps answering status,
+// and never hears about another interface event for as long as it lives. The
+// retry costs one ubus call for each backoff step, at most one a minute, and
+// nothing at all in the normal case, since the first successful dump cancels
+// it.
+//
+// subscribe() is idempotent, so the call costs nothing on a subscription that
+// is still good. An exception from it is not logged: the object is not there
+// yet, which is the case this function is for.
+retry_netifd = function() {
+	if (sub) {
+		try {
+			sub.subscribe('network.interface');
+		}
+		catch (e) {
+		}
+	}
+
+	refresh_soon();
+
+	resub_delay = resub_delay ? resub_delay * 2 : 2;
+	if (resub_delay > 60)
+		resub_delay = 60;
+
+	if (resub_timer)
+		resub_timer.set(resub_delay * 1000);
+	else
+		resub_timer = uloop.timer(resub_delay * 1000, function() { retry_netifd(); });
+};
+
+function uplink_for_interface(iface) {
+	for (let name in uplinks)
+		if (uplinks[name].interface == iface)
+			return uplinks[name];
+	return null;
+}
+
+// One notification from netifd. An interface.down is applied at once, without
+// the debounce and before the refresh that follows it: it is the one event
+// where the delay between the fact and its publication is the whole cost. An
+// interface.down, an interface.update and an interface.up each ask for a
+// refresh of the interface list.
+function on_netifd_notify(notify) {
+	let t = notify ? notify.type : null;
+	let d = notify ? notify.data : null;
+
+	if (!t || !d)
+		return;
+
+	let iface = d.interface;
+
+	if (t == 'interface.down') {
+		let u = iface ? uplink_for_interface(iface) : null;
+		if (u) {
+			u.resolved = {};
+			apply_facts(u, { up: false, proto: null, device: u.device, has4: false, has6: false, dns: [] });
+		}
+		refresh_soon();
+		return;
+	}
+
+	if (t == 'interface.update' || t == 'interface.up') {
+		refresh_soon();
+		return;
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The ubus object
+
+function method_list(req) {
+	let names = [];
+
+	for (let name in uplinks)
+		push(names, name);
+
+	return {
+		schema: SCHEMA,
+		instance: INSTANCE,
+		generation: GENERATION,
+		uplinks: names
+	};
+}
+
+// The status method. A name that is not known gives an empty uplinks object
+// and not an error. An uplink can disappear between the load of a page and its
+// next poll, and a consumer that must tell "gone" from "broken" by an error
+// code gets it wrong.
+function method_status(req) {
+	let a = req.args || {};
+	let only = (type(a.uplink) == 'string' && a.uplink != '') ? a.uplink : null;
+
+	return document(only);
+}
+
+// The recheck method: start a cycle now on one uplink or on all of them.
+//
+// The method is rate limited for each uplink, because it is reachable from a
+// LuCI session, and a page that polls it in a loop would make a browser tab
+// send a stream of requests to the server of a third party.
+//
+// The streak goes to zero. The backoff is a property of how long a state has
+// persisted with no request, and this is a request.
+function method_recheck(req) {
+	let a = req.args || {};
+	let only = (type(a.uplink) == 'string' && a.uplink != '') ? a.uplink : null;
+	let out = [];
+	let t = now();
+
+	for (let name in uplinks) {
+		if (only != null && only != name)
+			continue;
+
+		let u = uplinks[name];
+		let since = (t == null || u.last_recheck == null) ? null : t - u.last_recheck;
+
+		if (u.cycle) {
+			push(out, { uplink: name, ok: false, reason: 'running' });
+			continue;
+		}
+
+		if (since != null && since < cfg.recheck_min_interval) {
+			push(out, {
+				uplink: name,
+				ok: false,
+				reason: 'rate_limited',
+				retry_after: cfg.recheck_min_interval - since
+			});
+			continue;
+		}
+
+		u.last_recheck = t;
+		u.streak = 0;
+
+		if (start_cycle(u))
+			push(out, { uplink: name, ok: true, reason: 'started' });
+		else
+			push(out, { uplink: name, ok: false, reason: u.state == cl.NONE ? 'no_route' : 'not_started' });
+	}
+
+	return {
+		schema: SCHEMA,
+		instance: INSTANCE,
+		generation: GENERATION,
+		results: out
+	};
+}
+
+// Publish the ubus object. Returns true when it is on the bus.
+//
+// Each method takes ubus_rpc_session beside its own arguments. uhttpd adds
+// that name to every call that a LuCI session makes, and a name that is not in
+// the policy of a method is refused before the handler runs. The handlers do
+// not read it.
+//
+// The argument policy is exact, and libubus checks it before a handler runs.
+// uc_ubus_object_call_args() rejects each argument name that is not in the
+// policy and each one whose type does not match, with
+// UBUS_STATUS_INVALID_ARGUMENT. So status names uplink in its policy: with an
+// empty policy {"uplink":"wan"} would be an error and not a filter.
+function publish() {
+	try {
+		obj = conn.publish('connectivity', {
+			list: {
+				call: method_list,
+				args: { ubus_rpc_session: '' }
+			},
+			status: {
+				call: method_status,
+				args: { uplink: '', ubus_rpc_session: '' }
+			},
+			recheck: {
+				call: method_recheck,
+				args: { uplink: '', ubus_rpc_session: '' }
+			}
+		});
+	}
+	catch (e) {
+		log_err(sprintf('publish failed: %s', e));
+		obj = null;
+	}
+
+	return obj ? true : false;
+}
+
+// ---------------------------------------------------------------------------
+// Startup
+
+function find_binary(candidates) {
+	for (let p in candidates)
+		if (fs.stat(p))
+			return p;
+	return null;
+}
+
+// The instance id of this process, from the time since boot that the caller
+// read and from the pid. When the pid cannot be read, the id is the time alone.
+//
+// The id is opaque and is only compared for equality. It lets a consumer see
+// that this process is not the one it talked to before: generation starts at 0
+// again on a restart, so generation cannot do it.
+//
+// The pid alone is not sufficient on a router, where pids are small and a
+// daemon that restarts in a loop can get the same one; the time since boot in
+// hundredths makes the pair distinct.
+function make_instance(up) {
+	let pid = fs.readlink('/proc/self');
+	let stamp = sprintf('%d%02d', up.secs, up.cs);
+
+	if (!pid || !match(pid, /^[0-9]+$/))
+		return stamp;
+
+	return sprintf('%s.%s', pid, stamp);
+}
+
+// Start the daemon: configuration, guards, binaries, the run directory, the
+// ubus object, the first interface list and the subscription to netifd.
+//
+// The uloop and ubus guards keep an exception in a timer, a process callback or
+// a ubus method from ending the daemon. An end of the daemon is worse than one
+// wrong answer: every consumer loses its subscription and the state files stay
+// at their last content. With a guard the same fault is a line in the log and
+// one cycle that the watchdog closes.
+//
+// The temporary directory is made before the first write_atomic, so that a
+// healthy start logs no failure that the retry of write_atomic then repairs.
+//
+// Nothing that a previous process left is kept. The init script removes the
+// run directory when the service is stopped, but procd does not run the init
+// script when it respawns a daemon that died, and a state file from the dead
+// process would then be read as the verdict of this one.
+//
+// The instance file is written before the other files, so that a consumer that
+// sees one of them also sees the instance they belong to.
+//
+// Without ubus there is no object to publish and no netifd to ask, so the
+// process exits. The respawn of procd starts it again when ubusd is there,
+// which is what an operator expects from a service that came up too early.
+//
+// The dump at startup is the one synchronous call in the daemon. It occurs
+// before uloop.run(), where a block costs nothing, and with it the object
+// answers a status query with real uplinks from the moment it is on the bus.
+//
+// Interface events come from a subscription to netifd, which also lets the
+// daemon ask netifd for the full interface list after each event. The remove
+// callback of the subscriber runs when the object of netifd goes away, and
+// starts retry_netifd, because the re-attach is not automatic on every build.
+// subscribe() is called explicitly in addition to the pattern list. The
+// patterns apply only where ucode is built with HAVE_UBUS_NEW_OBJ_CB, and the
+// call is idempotent, so the two together are correct on each build. The start
+// order does not matter: ubus_register_subscriber() runs its new-object
+// callback over the objects that exist already.
+//
+// A start before netifd is the usual case on a cold boot and not an error. On a
+// libubus without the new-object callback nothing else would attach the
+// subscription, so retry_netifd starts when the dump did not answer.
+function main() {
+	cfg = load_config();
+
+	if (!cfg.enabled) {
+		log_info('disabled in /etc/config/connectivity, exiting');
+		exit(0);
+	}
+
+	probes = cfg.probes;
+
+	uloop.init();
+
+	try {
+		uloop.guard(function(ex) {
+			log_err(sprintf('unhandled exception in a uloop callback: %s', ex));
+		});
+	}
+	catch (e) {
+		log_warn(sprintf('cannot install the uloop exception guard: %s', e));
+	}
+
+	CURL = find_binary([ '/usr/bin/curl', '/bin/curl' ]);
+	if (!CURL)
+		log_err('curl is not installed; every uplink is published as unknown with the reason curl_missing, which tells a consumer that this daemon cannot measure');
+
+	PING = find_binary([ '/bin/ping', '/usr/bin/ping' ]);
+	if (!PING)
+		log_warn('ping is not installed; ICMP ping probes will report unknown');
+
+	NSLOOKUP = find_binary([ '/usr/bin/nslookup', '/bin/nslookup' ]);
+	if (!NSLOOKUP && cfg.resolve)
+		log_warn('nslookup is not installed; probes will use the system resolver');
+
+	TIMEOUT_BIN = find_binary([ '/usr/bin/timeout', '/bin/timeout' ]);
+	if (!TIMEOUT_BIN && NSLOOKUP && cfg.resolve)
+		log_info('the timeout applet is not installed; the resolver budget is enforced by the -timeout option of nslookup alone');
+
+	let up = uptime();
+
+	if (up == null) {
+		log_err('cannot read the time since boot from /proc/uptime, so no instance id and no age can be made');
+		exit(1);
+	}
+
+	INSTANCE = make_instance(up);
+
+	mkdirp(RUNDIR);
+	mkdirp(UPLINKDIR);
+	mkdirp(PROBEDIR);
+	mkdirp(TMPDIR);
+
+	empty_dir(UPLINKDIR);
+	empty_dir(PROBEDIR);
+	empty_dir(TMPDIR);
+
+	write_atomic(RUNDIR + '/instance', INSTANCE + '\n');
+	write_global_files();
+
+	try {
+		conn = ubus.connect();
+	}
+	catch (e) {
+		conn = null;
+	}
+
+	if (!conn) {
+		log_err('cannot connect to ubus');
+		exit(1);
+	}
+
+	try {
+		ubus.guard(function(ex) {
+			log_err(sprintf('unhandled exception in a ubus callback: %s', ex));
+		});
+	}
+	catch (e) {
+		log_warn(sprintf('cannot install the ubus exception guard: %s', e));
+	}
+
+	if (!publish()) {
+		log_err('cannot publish the "connectivity" ubus object');
+		exit(1);
+	}
+
+	let seen_netifd = false;
+
+	try {
+		let res = conn.call('network.interface', 'dump');
+		if (res) {
+			apply_dump(res);
+			seen_netifd = true;
+		}
+		else {
+			log_warn('netifd did not answer a dump at startup');
+		}
+	}
+	catch (e) {
+		log_warn(sprintf('netifd is not answering yet: %s', e));
+	}
+
+	try {
+		sub = conn.subscriber(function(notify) { on_netifd_notify(notify); },
+				      function(remove) { retry_netifd(); },
+				      [ 'network.interface' ]);
+		if (sub)
+			sub.subscribe('network.interface');
+		else
+			log_err('cannot subscribe to netifd; interface events will be missed');
+	}
+	catch (e) {
+		log_err(sprintf('cannot subscribe to netifd: %s', e));
+	}
+
+	if (!seen_netifd)
+		retry_netifd();
+
+	log_info(sprintf('instance %s, schema %d, %d probes, %d uplinks',
+			 INSTANCE, SCHEMA, length(probes), length(keys(uplinks))));
+
+	uloop.run();
+	uloop.done();
+}
+
+main();

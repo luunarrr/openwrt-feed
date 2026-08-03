@@ -1,0 +1,805 @@
+name: Feed
+
+# The only place any of these four packages is built for a router.
+#
+# They have to be built together rather than collected from the source
+# repositories' own releases, because apk verifies a single binary index
+# (packages.adb) per repository line. An index covers the packages that were in
+# the directory when it was written, so separately-built indexes cannot be
+# merged by copying files into one place -- and regenerating one by hand needs
+# apk-tools v3, which no runner image carries. One SDK invocation over all four
+# packages produces the combined directory and its index as a matter of course.
+on:
+  # Fired by the source repositories after their own tests pass. The type says
+  # which of them moved; it is recorded and otherwise unused, for the reason in
+  # the build matrix below.
+  repository_dispatch:
+    types: [release, master]
+  workflow_dispatch:
+  # A dropped dispatch would otherwise leave the master channel pinned to
+  # whatever it last saw, with nothing anywhere saying so.
+  schedule:
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# Two runs deploying Pages at once would race to publish different trees.
+concurrency:
+  group: feed
+  cancel-in-progress: false
+
+env:
+  # The firmware this feed is installed on. apk records dependency constraints
+  # against the SDK's package versions, so a package built against a different
+  # release fails to install with nothing more useful than "uninstallable".
+  OPENWRT_VERSION: "25.12.5"
+  HYSTERIA_REPO: luunarrr/hysteria
+  LUCI_REPO: luunarrr/luci-proto-hysteria
+
+jobs:
+  # Resolved once, here, rather than in each of the fourteen build jobs: master
+  # can move while a run is in flight, and jobs that each resolved for themselves
+  # could publish a feed whose packages came from different commits.
+  resolve:
+    name: Resolve sources
+    runs-on: ubuntu-latest
+    outputs:
+      refs: ${{ steps.resolve.outputs.refs }}
+    steps:
+      - name: Resolve both channels for both repositories
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # The master channel's ordering number. See the comment on $mver below
+          # for why the version needs one and why this is the number chosen.
+          BUILD_SERIAL: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+
+          # A channel is (ref to build, version to stamp). The release channel
+          # builds each repository's latest release; the master channel builds
+          # its master tip, versioned against that same release so the two order
+          # correctly -- apk sorts a _git suffix above a bare version, so master
+          # always outranks the release it descends from.
+          describe() {
+            local repo=$1 prefix=$2 tag base sha
+            tag=$(gh api "repos/${repo}/releases/latest" --jq .tag_name 2>/dev/null || true)
+            base="${tag#"$prefix"}"
+            [ -n "$base" ] || base="0.0.0"
+            sha=$(gh api "repos/${repo}/commits/master" --jq .sha)
+
+            # apk reserves "-" for its own -r<n> release field, so a tag like
+            # 2.10.0-ppp.1 would produce "2.10.0-ppp.1-r1" and be rejected
+            # outright. Reduce a release version to its numeric spine; the master
+            # version keeps its suffix, which apk accepts as-is.
+            local relver
+            relver=$(printf '%s' "$base" | sed 's/[^0-9.]\{1,\}/./g; s/\.\{2,\}/./g; s/^\.//; s/\.$//')
+            [ -n "$relver" ] || relver="0.0.0"
+
+            # The build serial in $mver is what makes a master build installable,
+            # and its absence was a silent failure rather than a visible one.
+            #
+            # A version whose only discriminator is the commit sha does not order
+            # in time: apk compares the token after "~" as text, so 9fbc198 sorts
+            # below b1277c1 and a router already carrying the second one reads the
+            # first as a downgrade. "apk add --upgrade" then finds its constraint
+            # satisfied and reports success having installed nothing, on a feed
+            # that rebuilt and published correctly. Roughly half of all master
+            # builds landed that way, with no error anywhere to notice.
+            #
+            # A commit count would not fix it -- amending the tip, which is the
+            # normal workflow in both source repositories, leaves the count
+            # unchanged. The serial has to be a property of the build rather than
+            # of the history, which is what a run number is.
+            #
+            # run_number rather than run_id: run_id is eleven digits, and apk
+            # parses a version token into an unsigned long, which is 32 bits on
+            # the 32-bit targets in the matrix below. A per-workflow counter
+            # cannot overflow anything.
+            #
+            # Two things reset or repeat it, both harmless and both worth knowing:
+            # a re-run reuses the number, which is correct because it rebuilds the
+            # same sha; and RENAMING THIS FILE restarts the count at 1, which
+            # would reintroduce exactly the bug above. Bump $relver if that ever
+            # happens.
+            #
+            # A bare "_git" parses as "_git0", so the first build carrying a
+            # serial outranks every sha-only build ever published and every stuck
+            # router upgrades on its next "apk add --upgrade".
+            jq -nc \
+              --arg tag "${tag:-}" --arg relver "$relver" \
+              --arg sha "$sha" --arg mver "${relver}_git${BUILD_SERIAL}~${sha:0:7}" \
+              '{release: {ref: $tag, version: $relver},
+                master:  {ref: $sha, version: $mver}}'
+          }
+
+          hy=$(describe "$HYSTERIA_REPO" "app/v")
+          lu=$(describe "$LUCI_REPO" "v")
+
+          refs=$(jq -nc --argjson hy "$hy" --argjson lu "$lu" '
+            {release: {hysteria: $hy.release, luci: $lu.release},
+             master:  {hysteria: $hy.master,  luci: $lu.master}}')
+          echo "refs=$refs" >> "$GITHUB_OUTPUT"
+          echo "$refs" | jq .
+
+      - name: Record what triggered this
+        run: |
+          echo "trigger: ${{ github.event_name }} ${{ github.event.action || '' }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "source:  ${{ github.event.client_payload.source || 'n/a' }}" >> "$GITHUB_STEP_SUMMARY"
+
+  # connectivityd is the only package in the feed with a test suite, and this
+  # job runs it: the classifier suites, and the daemon itself against stand-in
+  # modules. It also parses every shipped ucode file and shell file.
+  #
+  # "needs: check" on the build below is the point of having this job at all,
+  # the same way luci-proto-hysteria's CI gates its dispatch on lint. This
+  # workflow is the only thing that builds, signs, indexes and publishes these
+  # packages, so the gate is the last place a broken classifier can be stopped
+  # before it is on a router.
+  #
+  # It runs when the feed builds rather than on a push, because this workflow
+  # has no push trigger: a change here is checked when the next dispatch or the
+  # Monday cron arrives, which is also the moment it would have been published.
+  check:
+    name: Check connectivityd
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # ucode is built from source. The runner image does not carry it, and the
+      # copy in apt is the version that the distribution froze, which is not the
+      # interpreter that the router runs.
+      #
+      # The source is the commit that the pinned OpenWrt release packages, with
+      # that release's own patches, read from package/utils/ucode at the release
+      # tag. So the interpreter here is the router's, the pin follows
+      # OPENWRT_VERSION with nothing to edit in two places, and a red job cannot
+      # come from ucode's main branch having moved while this repository stood
+      # still. A release whose Makefile does not name a full commit id fails
+      # the step.
+      #
+      # Every binding that would drag in libubox, libubus, libuci, zlib or
+      # OpenSSL is off; fs, io, math and struct stay, and json-c is then the
+      # whole dependency list, which is what keeps this step under a minute.
+      # Nothing dropped is missed: the suites import files/classify.uc, which
+      # touches no I/O at all, the compile check below resolves no modules for
+      # the reason given there, and the run of the daemon after it brings its
+      # own stand-ins for the modules that are off.
+      #
+      # The source turns its warnings into errors, and the packaged commit is
+      # older than the compiler of the runner image. With that compiler, strchr
+      # and strrchr give back a const pointer for a const string, and the source
+      # assigns the result to a plain pointer. That one diagnostic stays a
+      # warning here; any other still fails the step.
+      - name: Build ucode
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libjson-c-dev
+          git clone --quiet --depth 1 --filter=blob:none --sparse \
+            --branch "v${OPENWRT_VERSION}" \
+            https://github.com/openwrt/openwrt.git openwrt-src
+          git -C openwrt-src sparse-checkout set package/utils/ucode
+          recipe=openwrt-src/package/utils/ucode
+          rev=$(sed -n 's/^PKG_SOURCE_VERSION:=\([0-9a-f]\{40\}\)[[:space:]]*$/\1/p' "$recipe/Makefile")
+          if [ -z "$rev" ]; then
+            echo "::error::OpenWrt ${OPENWRT_VERSION} names no full ucode commit in package/utils/ucode/Makefile"
+            exit 1
+          fi
+
+          git init --quiet ucode-src
+          git -C ucode-src fetch --quiet --depth 1 https://github.com/jow-/ucode.git "$rev"
+          git -C ucode-src checkout --quiet FETCH_HEAD
+          got=$(git -C ucode-src rev-parse HEAD)
+          if [ "$got" != "$rev" ]; then
+            echo "::error::asked for ucode $rev and got $got"
+            exit 1
+          fi
+
+          for p in "$recipe"/patches/*.patch; do
+            [ -f "$p" ] || continue
+            patch -d ucode-src -p1 < "$p"
+          done
+          echo "ucode @ $rev, as packaged by OpenWrt ${OPENWRT_VERSION}"
+
+          cmake -S ucode-src -B ucode-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS=-Wno-error=discarded-qualifiers \
+            -DUBUS_SUPPORT=OFF -DUCI_SUPPORT=OFF -DULOOP_SUPPORT=OFF \
+            -DRTNL_SUPPORT=OFF -DNL80211_SUPPORT=OFF -DSOCKET_SUPPORT=OFF \
+            -DRESOLV_SUPPORT=OFF -DLOG_SUPPORT=OFF -DDIGEST_SUPPORT=OFF \
+            -DZLIB_SUPPORT=OFF -DDEBUG_SUPPORT=OFF
+          cmake --build ucode-build -j"$(nproc)"
+          echo "$PWD/ucode-build" >> "$GITHUB_PATH"
+
+      # Every shipped file is compiled on its own before anything is run, so
+      # that a stray brace is reported against its file and line. Left to the
+      # router, it surfaces as procd restarting a service that dies on startup,
+      # every five seconds, in syslog and nowhere else.
+      #
+      # No stub modules are needed for this step, which is worth a line because
+      # it looks like they would be: the daemon reaches fs, uci, ubus and uloop
+      # through require(), and require() is a runtime call that compilation
+      # never performs. It is the "import ... from" form that resolves at
+      # compile time, and a file that grows one would need
+      # "-c dynlink=<module>" here rather than a directory of fakes.
+      #
+      # A glob that matches nothing arrives as the pattern itself, so the loop
+      # tests that each name is a file: a renamed classifier fails the job.
+      - name: Compile every shipped ucode file
+        working-directory: connectivityd
+        run: |
+          set -eu
+          rc=0
+          found=0
+          for f in files/connectivityd files/*.uc; do
+            [ -f "$f" ] || {
+              echo "::error::$f does not exist -- has the layout changed?"
+              rc=1
+              continue
+            }
+            found=$((found + 1))
+            if ucode -c -S -o /dev/null "$f" 2>/tmp/err; then
+              echo "ok    $f"
+            else
+              echo "::error file=connectivityd/$f::$(head -3 /tmp/err | tr '\n' ' ')"
+              sed 's/^/      /' /tmp/err
+              rc=1
+            fi
+          done
+          echo "$found file(s) compiled"
+          exit "$rc"
+
+      # The shell files of the package are parsed too, and none of them is run.
+      # A quote or a brace that is not closed in the init script is a service
+      # that rc.common cannot source, so the daemon never starts, and the only
+      # place that shows it is the log of the router.
+      #
+      # The list is every file under files/ whose first line names a shell,
+      # which the init script does before it names rc.common, and
+      # files/hotplug-README, which has no such line and which hotplug-call
+      # sources with every other file of its directory. Each file is parsed
+      # with sh and with dash; a file of the list that is absent, a
+      # list that is empty and a parser that is absent fail the step.
+      - name: Parse every shipped shell file
+        working-directory: connectivityd
+        run: |
+          set -eu
+          rc=0
+          found=0
+          for p in sh dash; do
+            command -v "$p" > /dev/null || {
+              echo "::error::the shell $p is not installed on this runner"
+              rc=1
+            }
+          done
+          [ "$rc" -eq 0 ] || exit "$rc"
+          [ -f files/hotplug-README ] || {
+            echo "::error::files/hotplug-README does not exist -- has the layout changed?"
+            rc=1
+          }
+          for f in files/*; do
+            [ -f "$f" ] || continue
+            case "$(head -n 1 "$f")" in
+              '#!/bin/sh'*|'#!/bin/ash'*) ;;
+              *) [ "$f" = files/hotplug-README ] || continue ;;
+            esac
+            found=$((found + 1))
+            for p in sh dash; do
+              if "$p" -n "$f" 2>/tmp/err; then
+                echo "ok    $p -n $f"
+              else
+                echo "::error file=connectivityd/$f::$p -n: $(head -3 /tmp/err | tr '\n' ' ')"
+                sed 's/^/      /' /tmp/err
+                rc=1
+              fi
+            done
+          done
+          if [ "$found" -lt 3 ]; then
+            echo "::error::$found shell file(s) under connectivityd/files/, and the package ships at least three -- has the layout changed?"
+            rc=1
+          fi
+          echo "$found shell file(s) parsed"
+          exit "$rc"
+
+      # -R states the mode of the run. Raw script mode is the default of the
+      # ucode program, and -R is given so that a suite is also read as a script
+      # when the interpreter is started under the name utpl, where the default
+      # is template mode.
+      # -L so that the run does not depend on each suite arranging its own
+      # require() path; it is resolved against the working directory, which is
+      # why this step has one.
+      #
+      # The two suites are also named one by one after the loop. A glob that
+      # matches nothing must not pass, and nothing else in this repository
+      # names these files, so a moved tests directory fails the job here.
+      - name: Run the offline suites
+        working-directory: connectivityd
+        run: |
+          set -eu
+          rc=0
+          found=0
+          for t in tests/*.uc; do
+            [ -f "$t" ] || continue
+            found=$((found + 1))
+            echo "--- $t"
+            ucode -R -L "files/*.uc" "$t" || {
+              echo "::error file=connectivityd/$t::suite failed"
+              rc=1
+            }
+          done
+          for t in tests/classify.uc tests/verdict.uc; do
+            [ -f "$t" ] || {
+              echo "::error::$t does not exist -- has the layout changed?"
+              rc=1
+            }
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "::error::no suites under connectivityd/tests/ -- has the layout changed?"
+            exit 1
+          fi
+          echo "$found suite(s) run"
+          exit "$rc"
+
+      # A compile proves that the daemon parses and nothing more: in ucode a
+      # call to a name that is not defined yet, or to a module function that
+      # does not exist, is an error at the moment the line runs. So the daemon
+      # is also run, from start-up to a verdict, with stand-ins for the four
+      # modules that need a router -- fs, uci, ubus and uloop -- found before
+      # any real one because -L puts tests/stubs first in the search path. The
+      # stand-in loop hands control to tests/stubs/scenario.uc, which plays the
+      # events of one scenario and checks the state files, the notifications
+      # and the hotplug environment after each.
+      #
+      # One process is one daemon, so each scenario is its own run. The last
+      # line of a good run is matched as well as the exit status, because a
+      # daemon that left before its loop started would also exit 0.
+      #
+      # The names are compared with the table of scenarios in the file, so a
+      # scenario that is in the file and not in this step fails the step, and
+      # so does a name here that the file does not have.
+      - name: Run the daemon against stand-in modules
+        working-directory: connectivityd
+        run: |
+          set -eu
+          rc=0
+          scenarios="full no_probe no_config auto_off stalled curl_missing netifd rearm discover portal config rundir no_clock"
+          in_file=$(sed -n 's/^[[:space:]]*\([a-z_]\{1,\}\): drive_[a-z_]\{1,\},\{0,1\}$/\1/p' tests/stubs/scenario.uc | sort | tr '\n' ' ')
+          in_step=$(printf '%s\n' $scenarios | sort | tr '\n' ' ')
+          if [ "$in_file" != "$in_step" ]; then
+            echo "::error file=connectivityd/tests/stubs/scenario.uc::the file has the scenarios [ $in_file] and this step runs [ $in_step]"
+            rc=1
+          fi
+          for s in $scenarios; do
+            echo "--- $s"
+            if SCENARIO="$s" ucode -R -L "tests/stubs/*.uc" -L "files/*.uc" files/connectivityd > /tmp/scenario.out 2>&1 \
+              && grep -qx "scenario $s: all checks passed" /tmp/scenario.out; then
+              sed 's/^/      /' /tmp/scenario.out
+            else
+              sed 's/^/      /' /tmp/scenario.out
+              echo "::error file=connectivityd/files/connectivityd::scenario $s failed"
+              rc=1
+            fi
+          done
+          exit "$rc"
+
+      # The install list against the directory, in both directions, and it is
+      # here rather than in the build below because it is a property of this
+      # repository rather than of an assembled feed.
+      #
+      # Forwards: INSTALL_DATA of a file that is not there fails in the install
+      # phase, which is twenty minutes of SDK setup after the mistake, once per
+      # architecture -- so what it looks like is half the matrix going red for
+      # unrelated reasons rather than one forgotten file.
+      #
+      # Backwards is the direction with no build error at all behind it: a file
+      # added to files/ and not added to the install list produces a green
+      # build, a signed package and a router missing a file, and the first
+      # symptom is whatever that file was supposed to do not happening.
+      #
+      # An install list that names nothing is this check not working, so it
+      # fails the step. grep runs with -x so that a name which is a prefix of
+      # another installed name is not read as installed.
+      - name: Check the install list against files/
+        working-directory: connectivityd
+        run: |
+          set -eu
+          grep -oE '\./files/[A-Za-z0-9._-]+' Makefile | sed 's|^\./||' | sort -u > /tmp/named
+          find files -type f | sort > /tmp/present
+
+          rc=0
+          if [ ! -s /tmp/named ]; then
+            echo "::error file=connectivityd/Makefile::no ./files/... paths found -- has the install list changed shape?"
+            exit 1
+          fi
+          while read -r f; do
+            [ -f "$f" ] || {
+              echo "::error file=connectivityd/Makefile::the install list names $f, which is not there"
+              rc=1
+            }
+          done < /tmp/named
+          while read -r f; do
+            grep -qxF "$f" /tmp/named || {
+              echo "::error file=connectivityd/Makefile::$f is in files/ but nothing installs it"
+              rc=1
+            }
+          done < /tmp/present
+          echo "$(wc -l < /tmp/named) file(s) installed, $(wc -l < /tmp/present) present"
+          exit "$rc"
+
+  build:
+    name: ${{ matrix.channel }} ${{ matrix.arch }}
+    needs: [resolve, check]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Both channels every time, whichever dispatch arrived. Deploying Pages
+        # replaces the whole site in one shot, so publishing a run that rebuilt
+        # only one channel would delete the other. Rebuilding both is the cheap
+        # way to keep the deploy atomic; the alternative is carrying the previous
+        # tree forward, which means trusting the live site as build input.
+        channel: [release, master]
+        # Package architectures, not CPU architectures. A router needs all of
+        # these packages, so an architecture covered by one and not the others is
+        # of no use -- this list is the intersection and has to stay that way.
+        #
+        # connectivityd is PKGARCH:=all and so constrains nothing here; the
+        # intersection is still the three that carry compiled code.
+        arch:
+          - aarch64_cortex-a53
+          - aarch64_cortex-a72
+          - aarch64_generic
+          - arm_cortex-a7
+          - mipsel_24kc
+          - mips_24kc
+          - x86_64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out the sources at the resolved refs
+        env:
+          REFS: ${{ needs.resolve.outputs.refs }}
+        run: |
+          set -euo pipefail
+          hy_ref=$(echo "$REFS" | jq -r '.["${{ matrix.channel }}"].hysteria.ref')
+          lu_ref=$(echo "$REFS" | jq -r '.["${{ matrix.channel }}"].luci.ref')
+          # An empty ref means that repository has no release yet. Say so, rather
+          # than let the clone check out whatever the default branch happens to
+          # be and publish it on the release channel.
+          for pair in "hysteria:$hy_ref" "luci:$lu_ref"; do
+            [ -n "${pair#*:}" ] || {
+              echo "::error::${pair%%:*} has no ref for the ${{ matrix.channel }} channel (no release published?)"
+              exit 1
+            }
+          done
+          git clone --quiet "https://github.com/${HYSTERIA_REPO}.git" src/hysteria
+          git -C src/hysteria checkout --quiet "$hy_ref"
+          git clone --quiet "https://github.com/${LUCI_REPO}.git" src/luci
+          git -C src/luci checkout --quiet "$lu_ref"
+          echo "hysteria @ $hy_ref, luci @ $lu_ref"
+
+      # One feed directory holding every package, which is what lets the
+      # SDK write one index over the lot. It also removes the placeholder
+      # Makefile the luci repository needed on its own: luci-proto-hysteria
+      # DEPENDS on hysteria2-ppp, and here that package is genuinely present.
+      - name: Assemble the feed
+        env:
+          REFS: ${{ needs.resolve.outputs.refs }}
+        run: |
+          set -euo pipefail
+          hy_ref=$(echo "$REFS" | jq -r '.["${{ matrix.channel }}"].hysteria.ref')
+          hy_ver=$(echo "$REFS" | jq -r '.["${{ matrix.channel }}"].hysteria.version')
+          lu_ver=$(echo "$REFS" | jq -r '.["${{ matrix.channel }}"].luci.version')
+
+          # --- hysteria2-ppp ---------------------------------------------------
+          mkdir -p feed/net
+          cp -r src/hysteria/openwrt/net/hysteria2-ppp feed/net/hysteria2-ppp
+          MK=feed/net/hysteria2-ppp/Makefile
+
+          # codeload names the extracted directory after the ref, with slashes
+          # collapsed, and PKG_BUILD_DIR has to match it or the build unpacks
+          # into a directory nothing then looks in.
+          url="https://codeload.github.com/${HYSTERIA_REPO}/tar.gz/${hy_ref}"
+          hash=$(curl -sL "$url" | sha256sum | cut -d' ' -f1)
+          suffix=$(printf '%s' "$hy_ref" | tr '/' '-')
+
+          sed -i "s|PKG_VERSION:=.*|PKG_VERSION:=${hy_ver}|" "$MK"
+          sed -i "s|PKG_SOURCE_URL:=.*|PKG_SOURCE_URL:=${url}?|" "$MK"
+          sed -i "s|PKG_HASH:=.*|PKG_HASH:=${hash}|" "$MK"
+          sed -i "s|PKG_BUILD_DIR:=.*|PKG_BUILD_DIR:=\$(BUILD_DIR)/hysteria-${suffix}|" "$MK"
+
+          # --- luci-proto-hysteria ---------------------------------------------
+          # The whole checkout, less its own VCS and CI directories.
+          #
+          # This was a list of the two paths the package had at the time --
+          # "Makefile htdocs" -- and that shape fails in the one direction nobody
+          # is watching. A package that grows a new top-level directory still
+          # resolves, still configures, and dies in install with
+          #
+          #   install: cannot stat './root/usr/share/luci/menu.d/...': No such file
+          #
+          # after twenty minutes of SDK setup. The release channel does not fail
+          # with it, because it builds a tag from before the directory existed, so
+          # half the matrix goes green and the whole thing reads as one arch being
+          # broken rather than as a missing file.
+          #
+          # An allowlist here buys nothing: everything under it is ours, and the
+          # SDK ignores what it has no use for.
+          # .claude cannot be in a fresh clone -- it is excluded locally rather
+          # than tracked -- but it has reached a commit in this project once
+          # before, and a stray agent worktree inside a package directory is not
+          # something to discover from a build log.
+          mkdir -p feed/luci/luci-proto-hysteria
+          cp -r src/luci/. feed/luci/luci-proto-hysteria/
+          rm -rf feed/luci/luci-proto-hysteria/.git \
+                 feed/luci/luci-proto-hysteria/.github \
+                 feed/luci/luci-proto-hysteria/.claude
+          sed -i "s|PKG_VERSION:=.*|PKG_VERSION:=${lu_ver}|" feed/luci/luci-proto-hysteria/Makefile
+
+          grep -E '^PKG_(VERSION|SOURCE_URL|HASH|BUILD_DIR)' "$MK"
+          grep -E '^PKG_VERSION' feed/luci/luci-proto-hysteria/Makefile
+
+      # Taken from the release the firmware is pinned to rather than OpenWrt's
+      # master: the patch stack, the pppd version and the source hash all have to
+      # be the ones this firmware was built with, or the result is a pppd that
+      # installs and then behaves unlike every other package on the box.
+      - name: Assemble ppp-multilink
+        env:
+          BUILD_SERIAL: ${{ github.run_number }}
+        run: |
+          set -eux
+          git clone --depth 1 --filter=blob:none --sparse \
+            --branch "v${OPENWRT_VERSION}" \
+            https://github.com/openwrt/openwrt.git openwrt-src
+          git -C openwrt-src sparse-checkout set package/network/services/ppp
+          cp -r openwrt-src/package/network/services/ppp feed/net/ppp
+
+          # Refuse to ship a package built on a guess. If OpenWrt has fixed the
+          # ifdef upstream then 322 is redundant and would fail to apply anyway,
+          # and the honest outcome is a red build that says so rather than a
+          # silently unpatched pppd that gets installed and does not work.
+          if ! grep -q 'ifdef USE_TDB' \
+              feed/net/ppp/patches/321-multilink_support_custom_iface_names.patch; then
+            echo "::error::OpenWrt's patch 321 no longer contains the stale USE_TDB guard."
+            echo "::error::Re-check whether 322 is still needed before shipping this package."
+            exit 1
+          fi
+          cp ppp-multilink/patches/322-fix_ifunit_tdb_macro.patch feed/net/ppp/patches/
+
+          # ppp and ppp-multilink are two variants of this one directory, and the
+          # SDK action runs "make package/ppp/compile", which builds whichever
+          # variant is the default. OpenWrt declares no DEFAULT_VARIANT here, so
+          # the default is plain ppp: without this the job produces a pppd with
+          # no multilink support at all.
+          #
+          # PROVIDES is what makes the swap survivable. OpenWrt gives each variant
+          # only its own auto-generated "<name>-any" -- ppp provides ppp-any,
+          # ppp-multilink provides ppp-multilink-any -- so nothing on the router
+          # treats one as satisfying a dependency on the other. The moment ppp is
+          # removed to make room for ppp-multilink, every package that depends on
+          # it (ppp-mod-pppoe, luci-proto-ppp, chat) is left unsatisfied, which is
+          # why the documented swap needs --force-depends. Declaring it is simply
+          # accurate: this is the same source with one build option turned on.
+          #
+          # It does NOT make the swap automatic, and nothing here could. Both
+          # variants install /usr/sbin/pppd, and package-pack.mk emits provides
+          # into apk metadata while dropping CONFLICTS entirely -- so there is no
+          # way to tell apk that these two replace each other, and the collision on
+          # that file is what it reports until ppp is removed by hand.
+          sed -i '/^  VARIANT:=multilink$/a\  DEFAULT_VARIANT:=1\n  PROVIDES:=ppp' feed/net/ppp/Makefile
+          grep -A2 '^  VARIANT:=multilink$' feed/net/ppp/Makefile | grep -q 'DEFAULT_VARIANT:=1'
+          grep -A2 '^  VARIANT:=multilink$' feed/net/ppp/Makefile | grep -q 'PROVIDES:=ppp'
+
+          # apk upgrades on version-release order, so the rebuild has to outrank
+          # the stock package or "apk add" is a no-op on a router that already
+          # has it. OpenWrt's published binary repository stamps a higher
+          # PKG_RELEASE than the tag's Makefile (e.g. 2.5.2-r5 when the tag has
+          # PKG_RELEASE:=3), so +1 sorts below the stock feed and "apk add
+          # --upgrade" replaces the patched pppd with the broken stock one.
+          # Offset by 100 plus the workflow run number so every build outranks
+          # both the stock release feed and any previous build of this feed.
+          CURRENT=$(sed -n 's/^PKG_RELEASE:=\([0-9]*\).*/\1/p' feed/net/ppp/Makefile)
+          test -n "$CURRENT"
+          NEW_REL=$((CURRENT + 100 + BUILD_SERIAL))
+          sed -i "s/^PKG_RELEASE:=.*/PKG_RELEASE:=${NEW_REL}/" feed/net/ppp/Makefile
+          grep -qx "PKG_RELEASE:=${NEW_REL}" feed/net/ppp/Makefile
+
+      # A copy and one stamp, and it is simpler than the step above for a
+      # reason worth writing down: connectivityd has no upstream. Its source is
+      # this repository, so there is no ref to resolve and no tarball hash to
+      # compute, and the Makefile carries PKG_VERSION, edited by hand. Both
+      # channels therefore build an identical package, which makes switching
+      # channel a no-op for this one.
+      #
+      # The stamp is PKG_RELEASE, set to the run number. apk upgrades on
+      # version-release order, so a rebuild that kept its release would be the
+      # package a router already has, and "apk add --upgrade" would report
+      # success having installed nothing. The release cannot come from the
+      # history of the directory -- the checkout is one commit deep, and
+      # amending the tip, which is the normal workflow here, changes no count --
+      # so it is a property of the build, the same serial the master channel's
+      # versions carry and for the same reason. The cost is that a run which
+      # changed nothing in connectivityd still publishes a new release of it.
+      # Renaming this file restarts the count; bump PKG_VERSION if that ever
+      # happens.
+      #
+      # The offline tests are not part of the package, so the copy of the tests
+      # directory is removed and the files the router runs are the only ucode
+      # in the package directory. The step has no install-list check: it copies
+      # the whole directory, so a file that the Makefile names can be missing
+      # only when it is not in this repository, and the "check" job tests that.
+      - name: Assemble connectivityd
+        env:
+          BUILD_SERIAL: ${{ github.run_number }}
+        run: |
+          set -eux
+          mkdir -p feed/net
+          cp -r connectivityd feed/net/connectivityd
+
+          grep -q '^PKG_RELEASE:=' feed/net/connectivityd/Makefile
+          sed -i "s/^PKG_RELEASE:=.*/PKG_RELEASE:=${BUILD_SERIAL}/" feed/net/connectivityd/Makefile
+          grep -qx "PKG_RELEASE:=${BUILD_SERIAL}" feed/net/connectivityd/Makefile
+
+          rm -rf feed/net/connectivityd/tests
+
+          grep -E '^PKG_(NAME|VERSION|RELEASE)' feed/net/connectivityd/Makefile
+
+      # A dependency on a package that only this feed can supply has to be met
+      # by this feed, and nothing downstream says so when it is not. The SDK
+      # builds a package whose dependency does not exist, the index is written
+      # and signed, and the first symptom is apk on a router refusing to
+      # install it. That is the state the feed is in whenever a source
+      # repository starts to depend on a package before this workflow carries
+      # it, so the run stops here, before twenty minutes of SDK set-up, and
+      # nothing is published.
+      #
+      # The names are the ones the completeness check below looks for: the
+      # packages no other repository line provides. A dependency on any other
+      # name is left to the SDK, because whether the base distribution
+      # provides it is not something this step can know without the
+      # distribution's own index.
+      #
+      # A feed in which no Makefile declares a dependency or defines a package
+      # is this check not working, so that fails the step too.
+      - name: Check the dependencies between the feed's own packages
+        run: |
+          set -eu
+          own="hysteria2-ppp luci-proto-hysteria ppp-multilink connectivityd"
+
+          grep -rhE --include=Makefile '^[[:space:]]*DEPENDS[[:space:]]*[:+]?=' feed > /tmp/depends || true
+          grep -rhE --include=Makefile '^define Package/[A-Za-z0-9._+-]+[[:space:]]*$' feed \
+            | sed 's|^define Package/||; s|[[:space:]]*$||' | sort -u > /tmp/defined
+
+          if [ ! -s /tmp/depends ] || [ ! -s /tmp/defined ]; then
+            echo "::error::found no DEPENDS line or no package definition under feed/ -- has the layout changed?"
+            exit 1
+          fi
+
+          rc=0
+          for name in $own; do
+            if grep -qE "(^|[[:space:]=])[+@]?([^[:space:]:]+:)?${name}([[:space:]<>=]|\$)" /tmp/depends; then
+              if grep -qxF "$name" /tmp/defined; then
+                echo "ok    $name is depended on and is in the feed"
+              else
+                echo "::error::a package in the feed depends on $name, which the feed does not carry and no other repository provides"
+                rc=1
+              fi
+            else
+              echo "      $name is not depended on by a package in the feed"
+            fi
+          done
+          exit "$rc"
+
+      # PRIVATE_KEY is what makes this feed installable without --allow-untrusted:
+      # the action writes it to private-key.pem and sets CONFIG_SIGNED_PACKAGES,
+      # so "make package/index" signs packages.adb with a key that is the same on
+      # every run. Left unset, each run signs with a key the SDK generated for
+      # itself and threw away, which no router can be told to trust.
+      #
+      # It has to be an EC prime256v1 key: OpenWrt derives the public half with
+      # "openssl ec -in private-key.pem -pubout" (package/Makefile), which fails
+      # on an RSA key with "expecting a ec key" -- after the whole SDK has been
+      # set up, so the cost of getting it wrong is a full build.
+      #
+      # A secret and not a variable. A variable is not masked until some step
+      # registers it with the runner, and a step's env: block is printed before
+      # its body runs -- so whichever step receives it first publishes it in the
+      # clear, and on a public repository that log is world-readable. No ordering
+      # avoids it: an ::add-mask:: step cannot protect its own env. Not
+      # hypothetical; it is what happened here on the first real run.
+      - name: Build
+        uses: openwrt/gh-action-sdk@main
+        env:
+          ARCH: ${{ matrix.arch }}-${{ env.OPENWRT_VERSION }}
+          FEED_DIR: ${{ github.workspace }}/feed
+          FEEDNAME: hysteria
+          PACKAGES: hysteria2-ppp luci-proto-hysteria ppp connectivityd
+          INDEX: 1
+          V: s
+          PRIVATE_KEY: ${{ secrets.FEED_SIGNING_KEY }}
+          # FEED_DIR sits inside the checkout, so the action's shfmt and refresh
+          # checks cannot work here -- the bind mount at /feed has no .git.
+          NO_REFRESH_CHECK: 1
+          NO_SHFMT_CHECK: 1
+
+      # A green build and an installable feed are separate claims. Check the
+      # second one: every package present, and an index next to them.
+      - name: Verify the feed is complete
+        run: |
+          set -eu
+          out="bin/packages/${{ matrix.arch }}/hysteria"
+          ls -la "$out"
+          missing=0
+          for pkg in hysteria2-ppp luci-proto-hysteria ppp-multilink connectivityd; do
+            if ! ls "$out"/${pkg}-*.apk >/dev/null 2>&1; then
+              echo "::error::${pkg} is missing from the ${{ matrix.channel }} feed for ${{ matrix.arch }}"
+              missing=1
+            fi
+          done
+          [ -f "$out/packages.adb" ] || { echo "::error::no packages.adb was written"; missing=1; }
+          [ "$missing" = 0 ]
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: feed-${{ matrix.channel }}-${{ matrix.arch }}
+          path: bin/packages/${{ matrix.arch }}/hysteria/
+          retention-days: 7
+
+  publish:
+    name: Publish
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: feed-*
+          path: artifacts/
+
+      - name: Lay out the site
+        env:
+          REFS: ${{ needs.resolve.outputs.refs }}
+          # Through the environment rather than interpolated into the script:
+          # a ${{ }} substitution happens before the shell parses anything, so
+          # its contents are read as code.
+          PUBKEY: ${{ vars.FEED_SIGNING_PUBKEY }}  # public by definition; a variable is right here
+        run: |
+          set -euo pipefail
+          mkdir -p site
+          for dir in artifacts/feed-*/; do
+            name=$(basename "$dir")            # feed-<channel>-<arch>
+            rest=${name#feed-}
+            channel=${rest%%-*}
+            arch=${rest#*-}
+            mkdir -p "site/${channel}/${arch}"
+            cp "$dir"* "site/${channel}/${arch}/"
+          done
+
+          # The public half of the signing key, so a router can be told to trust
+          # this feed rather than be run with --allow-untrusted forever.
+          mkdir -p site/key
+          if [ -n "${PUBKEY:-}" ]; then
+            printf '%s\n' "$PUBKEY" > site/key/luunarrr-feed.pem
+          else
+            echo "::warning::no FEED_SIGNING_PUBKEY set; routers will need --allow-untrusted"
+          fi
+
+          echo "$REFS" | jq . > site/manifest.json
+          cp README.md site/README.md 2>/dev/null || true
+          find site -type f | sort | sed 's/^/  /'
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4
