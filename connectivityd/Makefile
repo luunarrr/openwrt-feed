@@ -15,7 +15,7 @@ PKG_NAME:=connectivityd
 # "apk add --upgrade" would find its constraint satisfied and report success
 # having installed nothing. The value here is what a build outside the workflow
 # gets.
-PKG_VERSION:=1.0.0
+PKG_VERSION:=2.0.0
 PKG_RELEASE:=1
 
 PKG_LICENSE:=MIT
@@ -55,7 +55,7 @@ define Package/connectivityd
   TITLE:=Per-uplink connectivity and captive-portal state on ubus
   URL:=https://github.com/luunarrr/openwrt-feed
   PKGARCH:=all
-  DEPENDS:=+ucode +ucode-mod-ubus +ucode-mod-uloop +ucode-mod-fs +ucode-mod-uci +curl
+  DEPENDS:=+ucode +ucode-mod-ubus +ucode-mod-uloop +ucode-mod-fs +ucode-mod-uci +ucode-mod-socket +curl
 endef
 
 define Package/connectivityd/description

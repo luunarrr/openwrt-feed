@@ -1,0 +1,27 @@
+{
+	"luci-app-connectivityd-status": {
+		"description": "Read connectivityd uplink status, targets, link quality and transition history",
+		"read": {
+			"ubus": {
+				"connectivity": [ "list", "status", "history", "targets" ]
+			}
+		}
+	},
+	"luci-app-connectivityd-recheck": {
+		"description": "Trigger a connectivity re-check or signal from LuCI",
+		"write": {
+			"ubus": {
+				"connectivity": [ "recheck", "signal" ]
+			}
+		}
+	},
+	"luci-app-connectivityd-config": {
+		"description": "Configure connectivityd settings, targets, uplinks and probes",
+		"read": {
+			"uci": [ "connectivity" ]
+		},
+		"write": {
+			"uci": [ "connectivity" ]
+		}
+	}
+}

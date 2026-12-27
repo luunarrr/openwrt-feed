@@ -154,6 +154,9 @@ function test_cadence() {
 	chk('chinamainland stops at ceiling', cl.interval_for(cl.CHINAMAINLAND, 20, cn_cfg), 300);
 	chk('chinamainland falls back to limited cadence when unset', cl.interval_for(cl.CHINAMAINLAND, 0, cfg), 10);
 	chk('chinamainland is adopted immediately', cl.required_streak(cl.CHINAMAINLAND), 1);
+	chk('filtered is adopted immediately', cl.required_streak(cl.FILTERED), 1);
+	chk('filtered defaults to 0s steady state', cl.interval_for(cl.FILTERED, 0, cfg), 0);
+	chk('filtered honours explicit interval_filtered', cl.interval_for(cl.FILTERED, 0, { interval_filtered: 300 }), 300);
 
 	chk('portal does not back off', cl.interval_for(cl.PORTAL, 0, cfg), 30);
 	chk('at all', cl.interval_for(cl.PORTAL, 9, cfg), 30);

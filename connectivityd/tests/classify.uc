@@ -407,9 +407,21 @@ function test_check_probe() {
 	chk('a ping probe without host is refused',
 	    cl.check_probe({ scope: 'global', type: 'ping', host: null, family: '4' }) != null, true);
 	chk('an unknown scope is refused',
-	    cl.check_probe({ scope: 'mars', type: 'http', url: 'http://x.example/', expect: 'ok', status: null, family: 'any' }) != null, true);
+	    cl.check_probe({ target: 'bad name!', type: 'http', url: 'http://x.example/', expect: 'ok', status: null, family: 'any' }) != null, true);
 	chk('a mismatched type and url scheme is refused',
 	    cl.check_probe({ scope: 'global', type: 'https', url: 'http://x.example/', expect: 'ok', status: null, family: 'any' }) != null, true);
+	chk('a dns probe with host and expect_cidr is accepted',
+	    cl.check_probe({ target: 'global', type: 'dns', host: 'dns.google', server: '8.8.8.8', expect_cidr: [ '8.8.8.8/32', '8.8.4.4/32' ], family: '4' }), null);
+	chk('a dns probe with bad cidr is refused',
+	    cl.check_probe({ target: 'global', type: 'dns', host: 'dns.google', expect_cidr: [ 'not-a-cidr' ], family: '4' }) != null, true);
+	chk('a tcp probe with host and port is accepted',
+	    cl.check_probe({ target: 'global', type: 'tcp', host: '1.1.1.1', port: 443, family: '4' }), null);
+	chk('a tcp probe without port is refused',
+	    cl.check_probe({ target: 'global', type: 'tcp', host: '1.1.1.1', family: '4' }) != null, true);
+	chk('an addon https probe with accept_any_http is accepted',
+	    cl.check_probe({ type: 'https', url: 'https://198.51.100.10:443/', accept_any_http: true, family: '4' }, true), null);
+	chk('a built-in https probe cannot use accept_any_http without expect or status',
+	    cl.check_probe({ target: 'global', type: 'https', url: 'https://x.example/', accept_any_http: true, family: 'any' }, false) != null, true);
 }
 
 test_check_probe();
@@ -446,10 +458,10 @@ function test_ping_and_matrix() {
 	]);
 	chk('CN ok + global dead -> chinamainland', s1.state, cl.CHINAMAINLAND);
 	chk('chinamainland keeps global failure reason', s1.reason, 'timeout');
-	chk('matrix global.http is limited', s1.matrix.global.http, cl.LIMITED);
-	chk('matrix chinamainland.https is full', s1.matrix.chinamainland.https, cl.FULL);
+	chk('targets global.http is limited', s1.targets.global.http.state, cl.LIMITED);
+	chk('targets chinamainland.https is full', s1.targets.chinamainland.https.state, cl.FULL);
 
-	// Scenario: global HTTP blocked, global HTTPS works -> full (matrix still shows http=limited)
+	// Scenario: global HTTP blocked, global HTTPS works -> full (targets still shows http=limited)
 	let s2 = cl.summarize_matrix([
 		{ scope: 'global', kind: 'http', state: cl.LIMITED, reason: 'reset', detail: null, portal_host: null },
 		{ scope: 'global', kind: 'https', state: cl.FULL, reason: 'ok', detail: null, portal_host: null },
@@ -459,8 +471,8 @@ function test_ping_and_matrix() {
 		{ scope: 'chinamainland', kind: 'ping', state: cl.FULL, reason: 'ok', detail: null, portal_host: null }
 	]);
 	chk('global HTTPS ok carries overall to full', s2.state, cl.FULL);
-	chk('matrix preserves global.http=limited', s2.matrix.global.http, cl.LIMITED);
-	chk('matrix preserves global.https=full', s2.matrix.global.https, cl.FULL);
+	chk('targets preserves global.http=limited', s2.targets.global.http.state, cl.LIMITED);
+	chk('targets preserves global.https=full', s2.targets.global.https.state, cl.FULL);
 
 	// Scenario: captive portal allowing ICMP ping -> still portal, never full
 	let s3 = cl.summarize_matrix([
@@ -482,14 +494,152 @@ function test_ping_and_matrix() {
 		{ scope: 'chinamainland', kind: 'http', state: cl.FULL, reason: 'ok', detail: null, portal_host: null }
 	]);
 	chk('global ping alone does not promote chinamainland to full', s4.state, cl.CHINAMAINLAND);
-	chk('matrix records global.ping=full concretely', s4.matrix.global.ping, cl.FULL);
+	chk('targets records global.ping=full concretely', s4.targets.global.ping.state, cl.FULL);
 
-	// Scenario: fold ordering places chinamainland between full and portal
-	chk('full outranks chinamainland', cl.fold([ cl.CHINAMAINLAND, cl.FULL ]), cl.FULL);
+	// Scenario (Model 2): global HTTPS ok + global DNS poisoned -> filtered
+	let s5 = cl.summarize_matrix([
+		{ target: 'global', kind: 'https', state: cl.FULL, reason: 'ok', detail: null, portal_host: null },
+		{ target: 'global', kind: 'dns', state: cl.FULL, reason: 'ok', detail: 'resolved 8.8.8.8', portal_host: null },
+		{ target: 'global', kind: 'dns', state: cl.POISONED, reason: 'dns_poisoned_race', detail: 'conflicting replies: 31.13.73.1 vs 142.250.190.4', portal_host: null },
+		{ target: 'chinamainland', kind: 'https', state: cl.FULL, reason: 'ok', detail: null, portal_host: null }
+	]);
+	chk('global web ok + dns poisoned -> filtered', s5.state, cl.FILTERED);
+	chk('filtered flags dns_poisoned', s5.dns_poisoned, true);
+	chk('filtered keeps dns poison reason', s5.reason, 'dns_poisoned_race');
+	chk('dns cell poisoned outranks clean dns probe', s5.targets.global.dns.state, cl.POISONED);
+
+	// Scenario: fold ordering places full > filtered > chinamainland > portal > poisoned > limited
+	chk('full outranks filtered', cl.fold([ cl.FILTERED, cl.FULL ]), cl.FULL);
+	chk('filtered outranks chinamainland', cl.fold([ cl.CHINAMAINLAND, cl.FILTERED ]), cl.FILTERED);
 	chk('chinamainland outranks portal and limited', cl.fold([ cl.LIMITED, cl.PORTAL, cl.CHINAMAINLAND ]), cl.CHINAMAINLAND);
 }
 
 test_ping_and_matrix();
+
+function raw_bytes(arr) {
+	let hex = '';
+	for (let b in arr)
+		hex = hex + sprintf('%02x', b & 0xff);
+	return hexdec(hex);
+}
+
+function make_dns_reply(txid, host, rcode, ip_bytes_list) {
+	let q = cl.dns_build_query(host, 'A', txid);
+	// Replace flags (bytes 2..3) with QR=1, RD=1, RA=1, rcode; ANCOUNT = length(ip_bytes_list)
+	let an = length(ip_bytes_list);
+	let hdr = raw_bytes([
+		(txid >> 8) & 0xff, txid & 0xff,
+		0x81, 0x80 | (rcode & 0x0f),
+		0x00, 0x01,
+		(an >> 8) & 0xff, an & 0xff,
+		0x00, 0x00,
+		0x00, 0x00
+	]);
+	let pkt = hdr + substr(q, 12);
+	for (let b in ip_bytes_list) {
+		// Pointer 0xc00c to question name, TYPE=A (1), CLASS=IN (1), TTL=60, RDLEN=4
+		pkt = pkt + raw_bytes([ 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, b[0], b[1], b[2], b[3] ]);
+	}
+	return pkt;
+}
+
+function test_dns_codec_and_poisoning() {
+	print("dns codec and classify_dns\n");
+
+	let q = cl.dns_build_query('www.google.com', 'A', 0x4242);
+	chk('dns query builds non-empty packet', length(q) > 12, true);
+
+	let r1 = make_dns_reply(0x4242, 'www.google.com', 0, [ [ 31, 13, 73, 1 ] ]);
+	let r2 = make_dns_reply(0x4242, 'www.google.com', 0, [ [ 142, 250, 190, 4 ] ]);
+	let p1 = cl.dns_parse_response(r1, 0x4242, 'A');
+	let p2 = cl.dns_parse_response(r2, 0x4242, 'A');
+
+	chk('dns response 1 parsed', p1 != null && join(',', p1.ips), '31.13.73.1');
+	chk('dns response 2 parsed', p2 != null && join(',', p2.ips), '142.250.190.4');
+	chk('wrong txid is rejected', cl.dns_parse_response(r1, 0x9999, 'A'), null);
+
+	let dspec = { name: 'gfw', target: 'global', type: 'dns', host: 'www.google.com', server: '8.8.8.8', family: '4' };
+	let dv = cl.classify_dns(dspec, { exit: 0, replies: [ p1, p2 ], dns_ms: 14, family: '4' });
+	chk('two conflicting replies for same txid -> poisoned', dv.state, cl.POISONED);
+	chk('with reason dns_poisoned_race', dv.reason, 'dns_poisoned_race');
+
+	// Duplicate identical reply is not poisoned
+	dv = cl.classify_dns(dspec, { exit: 0, replies: [ p2, p2 ], dns_ms: 40, family: '4' });
+	chk('duplicate identical reply is full', dv.state, cl.FULL);
+
+	// Private/bogon answer -> poisoned
+	let rbog = make_dns_reply(0x4242, 'www.google.com', 0, [ [ 127, 0, 0, 1 ] ]);
+	dv = cl.classify_dns(dspec, { exit: 0, replies: [ cl.dns_parse_response(rbog, 0x4242, 'A') ], dns_ms: 5, family: '4' });
+	chk('loopback reply is poisoned', dv.state, cl.POISONED);
+	chk('with reason dns_poisoned_bogon', dv.reason, 'dns_poisoned_bogon');
+
+	// NXDOMAIN canary
+	let nxspec = { name: 'nx', target: 'global', type: 'dns', host: 'probe.invalid', expect_nxdomain: true, family: '4' };
+	let rnx = make_dns_reply(0x4242, 'probe.invalid', 3, []);
+	dv = cl.classify_dns(nxspec, { exit: 0, replies: [ cl.dns_parse_response(rnx, 0x4242, 'A') ], dns_ms: 10, family: '4' });
+	chk('NXDOMAIN on canary is full', dv.state, cl.FULL);
+
+	let rhijack = make_dns_reply(0x4242, 'probe.invalid', 0, [ [ 198, 51, 100, 99 ] ]);
+	dv = cl.classify_dns(nxspec, { exit: 0, replies: [ cl.dns_parse_response(rhijack, 0x4242, 'A') ], dns_ms: 10, family: '4' });
+	chk('IP answer on NXDOMAIN canary is poisoned', dv.state, cl.POISONED);
+	chk('with reason dns_poisoned_hijack', dv.reason, 'dns_poisoned_hijack');
+
+	// Static CIDR check
+	let cspec = { name: 'dg', target: 'global', type: 'dns', host: 'dns.google', expect_cidr: [ '8.8.8.8/32', '8.8.4.4/32' ], family: '4' };
+	let rgood = make_dns_reply(0x4242, 'dns.google', 0, [ [ 8, 8, 8, 8 ] ]);
+	dv = cl.classify_dns(cspec, { exit: 0, replies: [ cl.dns_parse_response(rgood, 0x4242, 'A') ], dns_ms: 8, family: '4' });
+	chk('matching CIDR is full', dv.state, cl.FULL);
+
+	dv = cl.classify_dns(cspec, { exit: 0, replies: [ p1 ], dns_ms: 8, family: '4' });
+	chk('IP outside expect_cidr is poisoned', dv.state, cl.POISONED);
+	chk('with reason dns_poisoned_mismatch', dv.reason, 'dns_poisoned_mismatch');
+
+	chk('ip_in_cidr v4 match', cl.ip_in_cidr('142.250.190.4', '142.250.0.0/15'), true);
+	chk('ip_in_cidr v4 miss', cl.ip_in_cidr('31.13.73.1', '142.250.0.0/15'), false);
+	chk('ip_in_cidr v6 match', cl.ip_in_cidr('2001:4860:4860::8888', '2001:4860:4860::/48'), true);
+}
+
+test_dns_codec_and_poisoning();
+
+function test_quality_parsers() {
+	print("quality parsers and grading\n");
+
+	let cm = cl.parse_curl_meta('200 198.51.100.7 0.005000 0.025000 0.065000 0.095000 0.100000', true);
+	chk('curl meta status', cm.status, 200);
+	chk('curl meta dns_ms', cm.quality.dns_ms, 5);
+	chk('curl meta tcp_ms', cm.quality.tcp_ms, 20);
+	chk('curl meta tls_ms', cm.quality.tls_ms, 40);
+	chk('curl meta ttfb_ms', cm.quality.ttfb_ms, 95);
+
+	let po = cl.parse_ping_output(
+		"PING 1.1.1.1 (1.1.1.1): 56 data bytes\n" +
+		"64 bytes from 1.1.1.1: seq=0 ttl=57 time=10.0 ms\n" +
+		"64 bytes from 1.1.1.1: seq=1 ttl=57 time=14.0 ms\n" +
+		"64 bytes from 1.1.1.1: seq=2 ttl=57 time=12.0 ms\n" +
+		"--- 1.1.1.1 ping statistics ---\n" +
+		"3 packets transmitted, 3 packets received, 0% packet loss\n" +
+		"round-trip min/avg/max = 10.0/12.0/14.0 ms\n"
+	);
+	chk('ping parsed tx', po.tx, 3);
+	chk('ping parsed rx', po.rx, 3);
+	chk('ping parsed loss', po.loss_pct, 0);
+	chk('ping parsed avg rtt', po.rtt_ms, 12);
+	chk('ping parsed jitter (mean |d|)', po.jitter_ms, 3);
+
+	let w = cl.compute_ping_window([
+		{ ok: true, rtt_ms: 10 },
+		{ ok: true, rtt_ms: 20 },
+		{ ok: false, rtt_ms: null },
+		{ ok: true, rtt_ms: 16 }
+	]);
+	chk('window loss_pct', w.loss_pct, 25);
+	chk('window avg rtt', w.rtt_ms, 15.3);
+	chk('window grade with 25% loss is poor', cl.grade_quality(w, null), 'poor');
+	chk('good quality grade', cl.grade_quality({ rtt_ms: 15, jitter_ms: 2, loss_pct: 0 }, null), 'good');
+	chk('fair quality grade on 120ms rtt', cl.grade_quality({ rtt_ms: 120, jitter_ms: 5, loss_pct: 0 }, null), 'fair');
+}
+
+test_quality_parsers();
 
 if (fail) {
 	printf("\n%d check(s) failed\n", fail);

@@ -89,6 +89,20 @@ function process(cmd, args, env, cb) {
 // The loop itself. Where the real one would block and dispatch events, this
 // one hands control to the scenario, which plays the events in a fixed order
 // and returns when it has checked everything.
+function handle(sock, cb, events) {
+	let s = sock && sock.__sock ? sock.__sock : null;
+	if (s)
+		s.handle_cb = cb;
+
+	return {
+		delete: function() {
+			if (s)
+				s.handle_cb = null;
+			return true;
+		}
+	};
+}
+
 function run() {
 	require('scenario').drive();
 }
@@ -98,10 +112,13 @@ return {
 	__procs: procs,
 	__fire: fire,
 
+	ULOOP_READ: 1,
+
 	init: function() { return true; },
 	guard: function(cb) { return true; },
 	timer: timer,
 	process: process,
+	handle: handle,
 	run: run,
 	done: function() { return true; }
 };

@@ -12,18 +12,18 @@ of every plaintext HTTP response. The answer to the second question is also not
 free — it costs a probe — so it is measured once, here, and read by everyone
 else.
 
-## The states
-
-NetworkManager's vocabulary, verbatim. Inventing a sixth word, or renaming one
-of these, would make every consumer learn a second vocabulary for no gain.
+## The states (schema 2)
 
 | state | meaning |
 | --- | --- |
 | `unknown` | there is no measurement: not yet, or this daemon cannot make one |
 | `none` | a probe cannot possibly succeed, so none is spent |
-| `portal` | something is intercepting |
 | `limited` | the link works, the internet does not |
-| `full` | at least one enabled probe fetched exactly what it asked for |
+| `poisoned` | DNS tampering detected (matrix `dns` cell / DNS-only target state) |
+| `portal` | something is intercepting |
+| `chinamainland` | global web probes failed while China mainland domestic web succeeded |
+| `filtered` | global web probes succeeded, while global DNS is poisoned |
+| `full` | global web probes succeeded and DNS is clean |
 
 **`unknown` is the fail-open value, and a consumer that reports a verdict or
 prefers one uplink to another must treat it as permission to proceed.** It is
@@ -173,7 +173,7 @@ so it appears when the daemon starts and disappears when it stops.
 
 Every reply and every notification carries:
 
-* **`schema`** — an integer, currently `1`. Fields are only ever added within a
+* **`schema`** — an integer, currently `2`. Fields are only ever added within a
   schema version. A consumer that does not recognise the number should fail
   open rather than guess.
 * **`instance`** — an opaque per-process id. Only ever compared for equality.
@@ -209,6 +209,8 @@ get it wrong.
   "global": "full",
   "global_previous": "limited",
   "global_reason": "ok",
+  "global_since": 341,
+  "global_age": 8071,
   "uptime": 8412,
   "uplinks": {
     "wan": {
@@ -274,6 +276,83 @@ in its configuration there is nothing to attribute it to — the failure still
 counts towards the uplink's own state, because it certainly happened. Enable
 `microsoft4` and `microsoft6`, which pin theirs, and both columns stay
 populated through a failure.
+
+#### `history` — `{ "uplink": "wan", "limit": 50 }`, or `{}` for all recorded transitions
+
+Returns recent state transitions kept in the daemon's in-memory ring buffer,
+newest first. Both `uplink` and `limit` are optional; naming an uplink that has
+no recorded transition yields an empty `transitions` array rather than an error.
+The ring buffer holds up to `history_size` entries (`100` by default, `0` to
+disable, capped at `1000`). Only real transitions — changes of an uplink's state
+or rollup-only moves when an uplink leaves the set — are recorded; repeated
+announcements of an unchanged state are not.
+
+```json
+{
+  "schema": 1,
+  "instance": "1873.41250",
+  "generation": 7,
+  "uptime": 8412,
+  "capacity": 100,
+  "total": 4,
+  "transitions": [
+    {
+      "seq": 4,
+      "generation": 7,
+      "at": 8400,
+      "age": 12,
+      "uplink": "wan",
+      "interface": "wan",
+      "device": "eth0",
+      "from": "portal",
+      "to": "full",
+      "duration": 145,
+      "reason": "ok",
+      "detail": null,
+      "portal_host": null,
+      "families": { "4": "full", "6": "none" },
+      "matrix": {
+        "global": { "http": "full", "https": "full", "ping": "full" },
+        "chinamainland": { "http": "full", "https": "full", "ping": "full" }
+      },
+      "global": "full",
+      "global_previous": "portal",
+      "global_changed": true
+    }
+  ]
+}
+```
+
+`at`, `age` and `duration` are seconds against `/proc/uptime` (or `null` when
+the uptime clock could not be read). `duration` is how long the uplink (or the
+rollup, for a rollup-only entry whose `uplink` is `null`) spent in `from`
+before moving to `to`. `total` counts every transition since this process
+started, including entries already evicted from the ring buffer.
+
+#### `signal` — `{ "source": "hysteria", "event": "link_down", "uplink": "wan", "reason": "LINK_DOWN" }`
+
+Informs `connectivityd` of a possible link status change. Signals are debounced
+per uplink (`signal_debounce_ms`, default 2000 ms, capped at `signal_debounce_max_ms`)
+and rate-limited by `signal_cooldown` (default 10 s), then trigger a full matrix
+test without resetting `state` or `since`. The same fields may also be broadcast
+as the ubus event `connectivity.signal`.
+
+#### `targets` — `{ "group": "hysteria:hy" }`, or `{}` for all groups
+
+Lists built-in and dynamically registered addon target groups and their probes.
+
+#### `targets_set` — `{ "group": "hysteria:hy", "targets": [...], "ttl": 0 }`
+
+Atomically creates or replaces all targets in a named addon group (such as a
+Hysteria interface's LAC servers). Refuses reserved names (`builtin`, `system`,
+`default`) and any target ID colliding with a built-in target. Addon targets
+appear in the uplink's `matrix` under `<group>/<id>` and are probed without
+affecting the built-in WAN verdict or resetting `since`.
+
+#### `targets_remove` — `{ "group": "hysteria:hy" }`
+
+Removes a dynamically registered addon target group and its matrix rows. Refuses
+reserved/built-in group names.
 
 #### `recheck` — `{ "uplink": "wan" }`, or `{}` for all of them
 
@@ -487,10 +566,11 @@ other reason".
 ### Command line
 
 ```
-connectivity-status [-j] [uplink ...]
+connectivity-status [-j] [-H] [uplink ...]
 ```
 
-Prints a table; exits 0 if every uplink is `full`, 1 if the router has internet
+Prints a table; `-H` prints the transition history instead of current state.
+Exits 0 if every uplink is `full`, 1 if the router has internet
 but not on every uplink, 2 if no uplink is `full` — which includes "nothing is
 known yet", because a script using the exit status is asking whether it can rely
 on this router's internet right now.
@@ -884,7 +964,7 @@ The LuCI ACL is installed as data that rpcd reads if it happens to be there —
 the grant appears at the next login with nothing restarted. That is why this
 package does not depend on rpcd and has no postinst.
 
-`connectivity-read` grants `list` and `status`; `connectivity-recheck` grants
+`connectivity-read` grants `list`, `status` and `history`; `connectivity-recheck` grants
 `recheck` as a write, because it sends packets.
 
 ## Testing
@@ -918,7 +998,7 @@ the daemon itself, with stand-ins for the four modules that need a router:
 
 ```sh
 for s in full no_probe no_config auto_off stalled curl_missing netifd rearm \
-	discover portal config rundir no_clock; do
+	discover portal config rundir no_clock history signal dns_race targets periodic; do
 	SCENARIO=$s ucode -R -L 'tests/stubs/*.uc' -L 'files/*.uc' files/connectivityd
 done
 ```

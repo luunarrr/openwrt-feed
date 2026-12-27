@@ -9,6 +9,7 @@ PPP link, and the connectivity daemon that lives alongside them:
 | `luci-proto-hysteria` | [luunarrr/luci-proto-hysteria](https://github.com/luunarrr/luci-proto-hysteria) | the LuCI protocol page |
 | `ppp-multilink` | this repository | OpenWrt's own `ppp`, rebuilt with one patch (see [`ppp-multilink/`](ppp-multilink/)) |
 | `connectivityd` | this repository | per-uplink connectivity and captive-portal state on ubus (see [`connectivityd/`](connectivityd/)) |
+| `luci-app-connectivityd` | this repository | LuCI status, transition history, and configuration interface for `connectivityd` (see [`luci-app-connectivityd/`](luci-app-connectivityd/)) |
 
 Nothing is built in the source repositories for the feed. They build and test
 their own code and publish their own release artifacts; this repository is the
@@ -32,7 +33,7 @@ echo 'https://openwrt-feed.77997.work/release/aarch64_cortex-a53/packages.adb' \
 wget -O /etc/apk/keys/luunarrr-feed.pem \
     https://openwrt-feed.77997.work/key/luunarrr-feed.pem
 apk update
-apk add hysteria2-ppp luci-proto-hysteria ppp-multilink connectivityd
+apk add hysteria2-ppp luci-proto-hysteria ppp-multilink connectivityd luci-app-connectivityd
 ```
 
 Substitute your own architecture — `apk --print-arch` will tell you, and it must
@@ -58,7 +59,7 @@ constraint satisfied and stops, which looks like success. To move an existing
 router onto a newer build, name them explicitly:
 
 ```sh
-apk add --upgrade hysteria2-ppp luci-proto-hysteria ppp-multilink connectivityd
+apk add --upgrade hysteria2-ppp luci-proto-hysteria ppp-multilink connectivityd luci-app-connectivityd
 ```
 
 Not a bare `apk upgrade`: that pulls every package on the router. And
@@ -91,16 +92,16 @@ can never join a Multilink PPP bundle.
 `master` exists so that master is installable without cutting a release in
 either source repository.
 
-`ppp-multilink` and `connectivityd` are not versioned by this scheme, because
-neither is built from a source repository whose refs there is anything to
+`ppp-multilink`, `connectivityd` and `luci-app-connectivityd` are not versioned by this scheme, because
+none of them is built from a source repository whose refs there is anything to
 resolve: the first takes OpenWrt's own `ppp` version with `PKG_RELEASE` raised
 by 100 plus the workflow run number (so it always outranks OpenWrt's published
-release feed as well as earlier builds here), and the second carries a version
-written by hand in its Makefile. Both channels therefore ship an identical build
+release feed as well as earlier builds here), and the other two carry a version
+written by hand in their Makefiles. Both channels therefore ship an identical build
 of each, and switching channel is a no-op for them.
 
-`connectivityd`'s `PKG_RELEASE` is not written by hand. The workflow sets it to
-its run number in the copy it builds, so the package reads `1.0.0-r412` and
+`connectivityd` and `luci-app-connectivityd`'s `PKG_RELEASE` are not written by hand. The workflow sets them to
+its run number in the copy it builds, so each package reads `1.0.0-r412` and
 every run publishes a release that outranks the last. apk upgrades on
 version-release order, so a rebuild that kept its release would be the version
 the router already has, and `apk add --upgrade` would report success having
@@ -131,9 +132,12 @@ A push to this repository does not start the workflow. A change to
 `connectivityd` or to `ppp-multilink` is built by the next dispatch or the
 weekly run; start the workflow by hand to publish it sooner.
 
-Every run starts with a `check` job over `connectivityd`: both offline suites, a
+Every run starts with `check` over `connectivityd` (both offline suites, a
 compile of the daemon and the classifier, a run of the daemon against stand-in
-modules, and the Makefile's install list against `files/` in both directions. The interpreter for it is built from the
+modules, and the Makefile's install list against `files/` in both directions)
+and `check-luci-connectivityd` over `luci-app-connectivityd` (JS/JSON syntax
+checks, install-list verification, and the Node test suite). The interpreter for
+`connectivityd` is built from the
 ucode commit that the pinned OpenWrt release packages, so the check runs on the
 router's language and not on whatever ucode's main branch is that day. The build
 matrix is gated on it, because a package whose source is in this repository has

@@ -35,10 +35,21 @@
 //   rundir        a write that loses its data, and a run directory that is
 //                 removed under the daemon
 //   no_clock      a time since boot that cannot be read while the daemon runs
+//   history       the transition ring buffer, filtering, limit, eviction, and
+//                 rollup-only transitions
+//   signal        external connectivity change signal, debouncing, coalescing,
+//                 cooldown, trigger attribution, and stable since timer
+//   dns_race      device-bound UDP DNS probe catching GFW race injection and
+//                 Model 2 filtered rollup
+//   targets       grouped addon target registration, replacement, removal, and
+//                 built-in target protection
+//   periodic      ongoing ICMP ping quality window, slow periodic HTTPS,
+//                 failure escalation, and stable since across re-probes
 //
 // Every public address is from a documentation range.
 
 let fs = require('fs');
+let cl = require('connectivity.classify');
 
 const RUN = '/var/run/connectivity';
 const UP = RUN + '/uplink';
@@ -118,7 +129,12 @@ if (which != 'no_probe')
 
 fs.__present['/usr/bin/curl'] = true;
 fs.__present['/usr/bin/nslookup'] = true;
+fs.__present['/bin/ping'] = true;
 fs.__present['/sbin/hotplug-call'] = true;
+
+if (which == 'full' || which == 'rearm' || which == 'portal' || which == 'discover') {
+	config.globals.interval_full = '1800';
+}
 
 if (which == 'full') {
 	fs.__dirs[RUN] = true;
@@ -142,6 +158,34 @@ else if (which == 'rearm') {
 }
 else if (which == 'discover') {
 	netifd.interfaces = [ LOOPBACK, LAN, WAN, WAN6, TUNNEL, TUNNEL6 ];
+}
+else if (which == 'history') {
+	config.globals = { history_size: '3', interval_full: '1800' };
+}
+else if (which == 'signal') {
+	config.globals = { signal_debounce_ms: '2000', signal_debounce_max_ms: '5000', signal_cooldown: '10', interval_full: '0' };
+}
+else if (which == 'dns_race') {
+	config.probes = [
+		{ '.name': 'firefox_https', target: 'global', type: 'https', url: 'https://' + HOST + '/success.txt', expect: 'success', family: '4', enabled: '1', periodic: '1' },
+		{ '.name': 'dns_gfw', target: 'global', type: 'dns', host: 'www.google.com', server: '8.8.8.8', family: '4', enabled: '1', periodic: '0' }
+	];
+}
+else if (which == 'targets') {
+	config.globals = { interval_full: '0' };
+}
+else if (which == 'periodic') {
+	config.globals = {
+		interval_full: '0',
+		periodic_interval_ping: '10',
+		periodic_interval_https: '600',
+		ping_fail_threshold: '3'
+	};
+	config.probes = [
+		{ '.name': 'firefox_http', target: 'global', type: 'http', url: 'http://' + HOST + '/success.txt', expect: 'success', family: '4', enabled: '1', periodic: '0' },
+		{ '.name': 'firefox_https', target: 'global', type: 'https', url: 'https://' + HOST + '/success.txt', expect: 'success', family: '4', enabled: '1', periodic: '1' },
+		{ '.name': 'cf_ping', target: 'global', type: 'ping', host: '1.1.1.1', family: '4', enabled: '1', periodic: '1' }
+	];
 }
 else if (which == 'config') {
 	fs.__present['/usr/bin/timeout'] = true;
@@ -478,7 +522,7 @@ function drain_hotplug(uloop) {
 function check_object(rec) {
 	chk('the object is published as connectivity', rec.name, 'connectivity');
 
-	for (let m in [ 'list', 'status', 'recheck' ]) {
+	for (let m in [ 'list', 'status', 'history', 'recheck', 'signal', 'targets', 'targets_set', 'targets_remove' ]) {
 		let def = rec.methods[m];
 
 		chk(sprintf('the method %s is published', m), def != null, true);
@@ -493,10 +537,16 @@ function check_object(rec) {
 	    bus.__invoke('list', { ubus_rpc_session: 'a' }).status, 'ok');
 	chk('status answers one that also names an uplink',
 	    bus.__invoke('status', { ubus_rpc_session: 'a', uplink: 'wan' }).status, 'ok');
+	chk('history answers one with uplink and limit',
+	    bus.__invoke('history', { ubus_rpc_session: 'a', uplink: 'wan', limit: 5 }).status, 'ok');
+	chk('targets answers a read call',
+	    bus.__invoke('targets', { ubus_rpc_session: 'a' }).status, 'ok');
 	chk('an argument that no policy names is refused',
 	    bus.__invoke('status', { colour: 'red' }).status, 'invalid_argument');
 	chk('and so is an uplink that is not a string',
 	    bus.__invoke('status', { uplink: 1 }).status, 'invalid_argument');
+	chk('and so is a history limit that is not an integer',
+	    bus.__invoke('history', { limit: 'five' }).status, 'invalid_argument');
 }
 
 // Every part of the announcement of the first full verdict: the hotplug call
@@ -533,7 +583,7 @@ function check_first_announcement(rec, uloop) {
 
 	chk('the event carries a payload for the uplink', p != null, true);
 	if (p != null) {
-		chk('with the schema', p.schema, 1);
+		chk('with the schema', p.schema, 2);
 		chk('the instance', p.instance, INSTANCE);
 		chk('the generation', p.generation, 1);
 		chk('not as a repeat', p.repeat, false);
@@ -1198,6 +1248,364 @@ function drive_no_clock(rec, uloop) {
 	chk('and no time in status', st != null ? st.since : 'no document', null);
 }
 
+function drive_history(rec, uloop) {
+	let h = ask('history', {});
+
+	chk('history starts empty', h != null && length(h.transitions) == 0, true);
+	chk('with the configured capacity', h != null ? h.capacity : null, 3);
+	chk('and zero total transitions', h != null ? h.total : null, 0);
+
+	// 1. unknown -> full at t=115 (was unknown since t=100, duration 15s)
+	fs.__boot.secs = 115;
+	chk('first cycle ends full', answer_cycle(uloop, 'wan', '198.51.100.7'), true);
+	drain_hotplug(uloop);
+
+	h = ask('history', {});
+	chk('one transition recorded', h != null ? length(h.transitions) : null, 1);
+	if (h != null && length(h.transitions) == 1) {
+		let e = h.transitions[0];
+		chk('with seq 1', e.seq, 1);
+		chk('generation 1', e.generation, 1);
+		chk('uplink wan', e.uplink, 'wan');
+		chk('device eth0', e.device, 'eth0');
+		chk('from unknown', e.from, 'unknown');
+		chk('to full', e.to, 'full');
+		chk('previous duration 15s', e.duration, 15);
+		chk('at 115', e.at, 115);
+		chk('age 0', e.age, 0);
+		chk('reason ok', e.reason, 'ok');
+		chk('global changed', e.global_changed, true);
+		chk('global is full', e.global, 'full');
+		chk('families v4 full', e.families != null ? e.families['4'] : null, 'full');
+	}
+
+	// Single debounced portal result must NOT add a history entry.
+	fs.__boot.secs = 130;
+	fire_timers(uloop);
+	let c = next_proc(uloop, 'connectivity-probe');
+	chk('confirming probe started', c != null, true);
+	if (c == null)
+		return;
+	answer_redirect(c, '302 198.51.100.7', 'http://login.example/start');
+
+	h = ask('history', {});
+	chk('debounced portal adds no transition', h != null ? h.total : null, 1);
+
+	// 2. Second portal result transitions full -> portal at t=160 (was full for 45s).
+	fs.__boot.secs = 160;
+	fire_timers(uloop);
+	let r = next_proc(uloop, 'connectivity-resolve');
+	if (r != null)
+		answer_resolver(r, '203.0.113.9');
+	c = next_proc(uloop, 'connectivity-probe');
+	chk('second portal probe started', c != null, true);
+	if (c == null)
+		return;
+	answer_redirect(c, '302 203.0.113.9', 'http://portal.example/login');
+	drain_hotplug(uloop);
+
+	// Repeat portal measurement must NOT add a transition.
+	fs.__boot.secs = 190;
+	fire_timers(uloop);
+	r = next_proc(uloop, 'connectivity-resolve');
+	if (r != null)
+		answer_resolver(r, '203.0.113.9');
+	c = next_proc(uloop, 'connectivity-probe');
+	if (c != null)
+		answer_redirect(c, '302 203.0.113.9', 'http://portal.example/login');
+	drain_hotplug(uloop);
+
+	h = ask('history', {});
+	chk('portal repeat adds no transition', h != null ? h.total : null, 2);
+	chk('newest transition is first', h != null && length(h.transitions) == 2 ? h.transitions[0].to : null, 'portal');
+	chk('with portal_host recorded', h != null && length(h.transitions) == 2 ? h.transitions[0].portal_host : null, 'portal.example');
+	chk('and age reflects current uptime', h != null && length(h.transitions) == 2 ? h.transitions[0].age : null, 30);
+	chk('and duration in full was 45s', h != null && length(h.transitions) == 2 ? h.transitions[0].duration : null, 45);
+
+	// Test limit and uplink filter.
+	let lim = ask('history', { limit: 1 });
+	chk('limit caps returned transitions', lim != null ? length(lim.transitions) : null, 1);
+	chk('and returns the newest one', lim != null && length(lim.transitions) == 1 ? lim.transitions[0].seq : null, 2);
+
+	let miss = ask('history', { uplink: 'nope' });
+	chk('unknown uplink filter returns empty list', miss != null ? length(miss.transitions) : null, 0);
+
+	// 3. interface.down transitions portal -> none at t=200.
+	fs.__boot.secs = 200;
+	rec.notify_cb({ type: 'interface.down', data: { interface: 'wan' } });
+	drain_hotplug(uloop);
+
+	// 4. Uplink leaves on netifd dump -> rollup-only transition none -> unknown at t=210.
+	// With capacity=3, seq 1 is evicted and seqs 4, 3, 2 remain.
+	fs.__boot.secs = 210;
+	fire_timers(uloop);
+	chk('dump requested', length(rec.deferred), 1);
+	if (length(rec.deferred) != 1)
+		return;
+	netifd.interfaces = [];
+	rec.deferred[0](0, dump());
+
+	h = ask('history', {});
+	chk('ring buffer caps entries at capacity', h != null ? length(h.transitions) : null, 3);
+	chk('total keeps full count across evictions', h != null ? h.total : null, 4);
+	if (h != null && length(h.transitions) == 3) {
+		chk('newest entry is rollup-only transition', h.transitions[0].uplink, null);
+		chk('rollup transitioned from none', h.transitions[0].from, 'none');
+		chk('rollup transitioned to unknown', h.transitions[0].to, 'unknown');
+		chk('rollup reason is no_uplink', h.transitions[0].reason, 'no_uplink');
+		chk('rollup duration was 10s', h.transitions[0].duration, 10);
+		chk('second entry is wan -> none', h.transitions[1].to, 'none');
+		chk('oldest kept entry is seq 2 (seq 1 evicted)', h.transitions[2].seq, 2);
+	}
+
+	let wan_only = ask('history', { uplink: 'wan' });
+	chk('uplink filter excludes rollup-only entries', wan_only != null ? length(wan_only.transitions) : null, 2);
+}
+
+function answer_ping(p, code, text) {
+	let f = arg_ending(p, '.ping');
+	if (f != null && text != null)
+		fs.__files[f] = text;
+	finish(p, code);
+}
+
+function raw_bytes(arr) {
+	let hex = '';
+	for (let b in arr)
+		hex = hex + sprintf('%02x', b & 0xff);
+	return hexdec(hex);
+}
+
+function make_dns_reply_pkt(txid, host, rcode, ip_bytes_list) {
+	let q = cl.dns_build_query(host, 'A', txid);
+	let an = length(ip_bytes_list);
+	let hdr = raw_bytes([
+		(txid >> 8) & 0xff, txid & 0xff,
+		0x81, 0x80 | (rcode & 0x0f),
+		0x00, 0x01,
+		(an >> 8) & 0xff, an & 0xff,
+		0x00, 0x00,
+		0x00, 0x00
+	]);
+	let pkt = hdr + substr(q, 12);
+	for (let b in ip_bytes_list)
+		pkt = pkt + raw_bytes([ 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, b[0], b[1], b[2], b[3] ]);
+	return pkt;
+}
+
+function drive_signal(rec, uloop) {
+	fs.__boot.secs = 100;
+	chk('initial cycle reaches full', answer_cycle(uloop, 'wan', '198.51.100.7'), true);
+	drain_hotplug(uloop);
+
+	let st = status_of('wan');
+	chk('since is 100 after reaching full', st != null ? st.since : null, 100);
+
+	// Two signals arrive close together -> second coalesces into first debounce timer.
+	fs.__boot.secs = 150;
+	let s1 = ask('signal', { source: 'hysteria', event: 'link_down', uplink: 'wan', reason: 'LINK_DOWN' });
+	chk('first signal debounces', s1 != null && length(s1.results) == 1 ? s1.results[0].status : null, 'debouncing');
+	chk('signal does not reset state to unknown', status_of('wan').state, 'full');
+	chk('signal does not reset since', status_of('wan').since, 100);
+
+	let s2 = ask('signal', { source: 'hysteria', event: 'link_down', uplink: 'wan', reason: 'PEER_DEAD' });
+	chk('second signal coalesces', s2 != null && length(s2.results) == 1 ? s2.results[0].status : null, 'coalesced');
+
+	// Debounce timer fires -> full test starts.
+	fs.__boot.secs = 152;
+	chk('debounce timer fires', fire_timers(uloop), 1);
+	let c = next_proc(uloop, 'connectivity-probe');
+	chk('full test started after debounce', c != null, true);
+	if (c == null)
+		return;
+
+	// If link is still full, since MUST remain 100!
+	answer_probe(c, '200 198.51.100.7 0.004 0.020 0.000 0.045 0.048', "success\n");
+	st = status_of('wan');
+	chk('re-probe confirming full keeps since=100 stable', st.since, 100);
+	chk('re-probe updates last_probe to 152', st.last_probe, 152);
+	chk('no extra history entry on unchanged state', ask('history', {}).total, 1);
+
+	// Signal within cooldown is rejected with cooldown.
+	fs.__boot.secs = 155;
+	let s3 = ask('signal', { source: 'hysteria', event: 'link_down', uplink: 'wan' });
+	chk('signal within cooldown returns cooldown', s3 != null && length(s3.results) == 1 ? s3.results[0].status : null, 'cooldown');
+
+	// After cooldown, signal triggers full test that finds limited -> transition recorded with signal trigger.
+	fs.__boot.secs = 170;
+	let s4 = ask('signal', { source: 'hysteria', event: 'link_down', uplink: 'wan' });
+	chk('signal after cooldown debounces', s4 != null && length(s4.results) == 1 ? s4.results[0].status : null, 'debouncing');
+	fire_timers(uloop);
+	c = next_proc(uloop, 'connectivity-probe');
+	chk('probe started', c != null, true);
+	if (c == null)
+		return;
+	finish(c, 28);
+	drain_hotplug(uloop);
+
+	st = status_of('wan');
+	chk('uplink transitioned to limited', st.state, 'limited');
+	chk('since updated on actual transition', st.since, 170);
+
+	let h = ask('history', {});
+	chk('transition recorded with signal trigger',
+	    h != null && length(h.transitions) >= 1 ? h.transitions[0].trigger : null, 'signal:hysteria/link_down');
+}
+
+function drive_dns_race(rec, uloop) {
+	let sock_mod = require('socket');
+
+	let r = next_proc(uloop, 'connectivity-resolve');
+	if (r != null)
+		answer_resolver(r, '198.51.100.7');
+	let c = next_proc(uloop, 'connectivity-probe');
+	chk('https probe started', c != null, true);
+	if (c == null)
+		return;
+	answer_probe(c, '200 198.51.100.7 0.005 0.025 0.060 0.090 0.095', "success\n");
+
+	chk('bound UDP dns socket created', length(sock_mod.__sockets), 1);
+	if (length(sock_mod.__sockets) != 1)
+		return;
+	let s = sock_mod.__sockets[0];
+	chk('socket bound to eth0', s.opts[sock_mod.SO_BINDTODEVICE], 'eth0');
+	chk('query sent to 8.8.8.8:53', length(s.sent) == 1 && s.sent[0].dst.address == '8.8.8.8' && s.sent[0].dst.port == 53, true);
+
+	let q = s.sent[0].data;
+	let txid = (ord(q, 0) << 8) | ord(q, 1);
+
+	let forged = make_dns_reply_pkt(txid, 'www.google.com', 0, [ [ 31, 13, 73, 1 ] ]);
+	let real = make_dns_reply_pkt(txid, 'www.google.com', 0, [ [ 142, 250, 190, 4 ] ]);
+	sock_mod.__deliver(s, forged);
+	sock_mod.__deliver(s, real);
+
+	let st = status_of('wan');
+	chk('Model 2 verdict is filtered when global https ok and dns poisoned', st != null ? st.state : null, 'filtered');
+	chk('dns_poisoned flag is true', st != null ? st.dns_poisoned : null, true);
+	chk('reason is dns_poisoned_race', st != null ? st.reason : null, 'dns_poisoned_race');
+	chk('matrix global dns cell is poisoned', st != null && st.matrix.global && st.matrix.global.methods.dns ? st.matrix.global.methods.dns.state : null, 'poisoned');
+	chk('matrix global https cell is full', st != null && st.matrix.global && st.matrix.global.methods.https ? st.matrix.global.methods.https.state : null, 'full');
+}
+
+function drive_targets(rec, uloop) {
+	fs.__boot.secs = 100;
+	chk('initial cycle reaches full', answer_cycle(uloop, 'wan', '198.51.100.7'), true);
+	drain_hotplug(uloop);
+	chk('initial since is 100', status_of('wan').since, 100);
+
+	let bad1 = ask('targets_set', { group: 'builtin', targets: [] });
+	chk('targets_set refuses builtin group', bad1 != null ? bad1.ok : null, false);
+	let bad2 = ask('targets_remove', { group: 'builtin' });
+	chk('targets_remove refuses builtin group', bad2 != null ? bad2.ok : null, false);
+	let bad3 = ask('targets_set', {
+		group: 'hysteria:hy',
+		targets: [ { id: 'global', probes: [ { method: 'ping', host: '198.51.100.10', family: '4' } ] } ]
+	});
+	chk('targets_set refuses target id colliding with built-in', bad3 != null ? bad3.ok : null, false);
+
+	fs.__boot.secs = 130;
+	let ok1 = ask('targets_set', {
+		group: 'hysteria:hy',
+		targets: [
+			{
+				id: 'lac-1',
+				label: 'LAC US1',
+				probes: [
+					{ method: 'https', url: 'https://198.51.100.10:443/', accept_any_http: true, family: '4' },
+					{ method: 'ping', host: '198.51.100.10', family: '4', periodic: true }
+				]
+			}
+		]
+	});
+	chk('targets_set accepts hysteria:hy group', ok1 != null && ok1.ok && ok1.count == 1, true);
+
+	let c = next_proc(uloop, 'connectivity-probe');
+	chk('LAC https probe started', c != null, true);
+	if (c != null)
+		answer_probe(c, '404 198.51.100.10 0.001 0.015 0.040 0.055 0.060', 'Not Found');
+	let p = next_proc(uloop, 'connectivity-ping');
+	chk('LAC ping probe started', p != null, true);
+	if (p != null)
+		answer_ping(p, 0, "64 bytes from 198.51.100.10: seq=0 time=15.0 ms\n1 packets transmitted, 1 packets received, 0% packet loss\n");
+
+	let st = status_of('wan');
+	chk('addon target appears in matrix', st.matrix['hysteria:hy/lac-1'] != null, true);
+	chk('addon target marked builtin=false', st.matrix['hysteria:hy/lac-1'].builtin, false);
+	chk('addon https accept_any_http marks 404 as full', st.matrix['hysteria:hy/lac-1'].methods.https.state, 'full');
+	chk('addon ping cell recorded', st.matrix['hysteria:hy/lac-1'].methods.ping.state, 'full');
+	chk('targets_set never resets uplink since', st.since, 100);
+
+	let ok2 = ask('targets_set', {
+		group: 'hysteria:hy',
+		targets: [ { id: 'lac-2', label: 'LAC JP1', probes: [ { method: 'ping', host: '198.51.100.20', family: '4' } ] } ]
+	});
+	chk('targets_set replaces group atomically', ok2 != null && ok2.ok, true);
+	p = next_proc(uloop, 'connectivity-ping');
+	if (p != null)
+		answer_ping(p, 1, "1 packets transmitted, 0 packets received, 100% packet loss\n");
+
+	st = status_of('wan');
+	chk('old lac-1 removed from matrix', st.matrix['hysteria:hy/lac-1'] == null, true);
+	chk('new lac-2 present in matrix', st.matrix['hysteria:hy/lac-2'] != null, true);
+	chk('failed addon LAC does not mark WAN limited', st.state, 'full');
+	chk('and still keeps since=100', st.since, 100);
+
+	let rm = ask('targets_remove', { group: 'hysteria:hy' });
+	chk('targets_remove succeeds', rm != null && rm.ok && rm.removed, true);
+	chk('lac-2 removed from matrix', status_of('wan').matrix['hysteria:hy/lac-2'] == null, true);
+}
+
+function drive_periodic(rec, uloop) {
+	fs.__boot.secs = 100;
+
+	let r = next_proc(uloop, 'connectivity-resolve');
+	if (r != null)
+		answer_resolver(r, '198.51.100.7');
+	let c = next_proc(uloop, 'connectivity-probe');
+	if (c != null)
+		answer_probe(c, '200 198.51.100.7 0.004 0.018 0.000 0.040 0.042', "success\n");
+	c = next_proc(uloop, 'connectivity-probe');
+	if (c != null)
+		answer_probe(c, '200 198.51.100.7 0.004 0.018 0.032 0.070 0.072', "success\n");
+	let p = next_proc(uloop, 'connectivity-ping');
+	chk('initial ping probe ran', p != null, true);
+	if (p != null)
+		answer_ping(p, 0, "64 bytes from 1.1.1.1: seq=0 time=12.0 ms\n64 bytes from 1.1.1.1: seq=1 time=16.0 ms\n2 packets transmitted, 2 packets received, 0% packet loss\n");
+	drain_hotplug(uloop);
+
+	let st = status_of('wan');
+	chk('initial state is full', st.state, 'full');
+	chk('initial since is 100', st.since, 100);
+	chk('quality grade is good', st.quality != null ? st.quality.grade : null, 'good');
+	chk('quality rtt_ms recorded', st.quality != null ? st.quality.rtt_ms : null, 14);
+	chk('per-method periodic timers armed (ping + https only)', armed(uloop), '9000,540000');
+
+	// Soft netifd route_changed while still up: MUST NOT reset since or flip state to unknown!
+	fs.__boot.secs = 140;
+	netifd.interfaces = [ {
+		interface: 'wan', up: true, proto: 'dhcp', l3_device: 'eth0', device: 'eth0',
+		route: [ { target: '0.0.0.0', mask: 0 }, { target: '::', mask: 0 } ],
+		'dns-server': [ '192.0.2.53' ]
+	} ];
+	rec.notify_cb({ type: 'interface.update', data: { interface: 'wan' } });
+	let dump_fired = false;
+	for (let t in uloop.__timers) {
+		if (t.armed && t.ms == 300) {
+			t.armed = false;
+			t.cb();
+			dump_fired = true;
+			break;
+		}
+	}
+	chk('refresh debounce fired', dump_fired, true);
+	chk('deferred dump requested', length(rec.deferred), 1);
+	if (length(rec.deferred) == 1)
+		rec.deferred[0](0, dump());
+
+	chk('soft route_changed keeps state full while re-probing', status_of('wan').state, 'full');
+	chk('soft route_changed keeps since=100 intact', status_of('wan').since, 100);
+}
+
 const SCENARIOS = {
 	full: drive_full,
 	no_probe: drive_no_probe,
@@ -1211,7 +1619,12 @@ const SCENARIOS = {
 	portal: drive_portal,
 	config: drive_config,
 	rundir: drive_rundir,
-	no_clock: drive_no_clock
+	no_clock: drive_no_clock,
+	history: drive_history,
+	signal: drive_signal,
+	dns_race: drive_dns_race,
+	targets: drive_targets,
+	periodic: drive_periodic
 };
 
 function drive() {

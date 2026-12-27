@@ -35,6 +35,8 @@ function cursor() {
 				list = config.probes;
 			else if (stype == 'uplink')
 				list = config.uplinks;
+			else if (stype == 'target' && config.targets)
+				list = config.targets;
 
 			for (let s in list)
 				cb(s);

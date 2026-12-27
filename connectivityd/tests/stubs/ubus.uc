@@ -104,6 +104,11 @@ function connect() {
 		event: function(name, data) {
 			push(rec.events, { name: name, data: data });
 			return true;
+		},
+
+		listener: function(pattern, cb) {
+			rec.listener_cb = cb;
+			return { remove: function() { return true; } };
 		}
 	};
 }

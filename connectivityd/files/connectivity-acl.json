@@ -1,9 +1,9 @@
 {
 	"connectivity-read": {
-		"description": "Read per-uplink connectivity state",
+		"description": "Read per-uplink connectivity state, targets, link quality and transition history",
 		"read": {
 			"ubus": {
-				"connectivity": [ "list", "status" ]
+				"connectivity": [ "list", "status", "history", "targets" ]
 			}
 		}
 	},
@@ -12,6 +12,22 @@
 		"write": {
 			"ubus": {
 				"connectivity": [ "recheck" ]
+			}
+		}
+	},
+	"connectivity-signal": {
+		"description": "Inform connectivityd of a possible connectivity change",
+		"write": {
+			"ubus": {
+				"connectivity": [ "signal" ]
+			}
+		}
+	},
+	"connectivity-targets": {
+		"description": "Register or remove addon target groups for probing",
+		"write": {
+			"ubus": {
+				"connectivity": [ "targets_set", "targets_remove" ]
 			}
 		}
 	}

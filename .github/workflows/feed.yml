@@ -366,7 +366,7 @@ jobs:
         run: |
           set -eu
           rc=0
-          scenarios="full no_probe no_config auto_off stalled curl_missing netifd rearm discover portal config rundir no_clock"
+          scenarios="full no_probe no_config auto_off stalled curl_missing netifd rearm discover portal config rundir no_clock history signal dns_race targets periodic"
           in_file=$(sed -n 's/^[[:space:]]*\([a-z_]\{1,\}\): drive_[a-z_]\{1,\},\{0,1\}$/\1/p' tests/stubs/scenario.uc | sort | tr '\n' ' ')
           in_step=$(printf '%s\n' $scenarios | sort | tr '\n' ' ')
           if [ "$in_file" != "$in_step" ]; then
@@ -430,9 +430,61 @@ jobs:
           echo "$(wc -l < /tmp/named) file(s) installed, $(wc -l < /tmp/present) present"
           exit "$rc"
 
+  check-luci-connectivityd:
+    name: Check luci-app-connectivityd
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Parse every shipped file
+        working-directory: luci-app-connectivityd
+        run: |
+          set -eu
+          rc=0
+          found=0
+          for f in $(find htdocs -name '*.js' | sort); do
+            found=$((found + 1))
+            if node --check "$f" 2>/tmp/err; then
+              echo "ok    $f"
+            else
+              echo "::error file=luci-app-connectivityd/$f::$(head -3 /tmp/err | tr '\n' ' ')"
+              sed 's/^/      /' /tmp/err
+              rc=1
+            fi
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "::error::no .js found under luci-app-connectivityd/htdocs/"
+            exit 1
+          fi
+
+          for f in $(find root -name '*.json' | sort); do
+            found=$((found + 1))
+            if python3 -m json.tool "$f" >/dev/null 2>/tmp/err; then
+              echo "ok    $f"
+            else
+              echo "::error file=luci-app-connectivityd/$f::$(head -3 /tmp/err | tr '\n' ' ')"
+              sed 's/^/      /' /tmp/err
+              rc=1
+            fi
+          done
+          echo "$found file(s) parsed"
+          exit "$rc"
+
+      - name: Run the LuCI suites
+        working-directory: luci-app-connectivityd
+        run: |
+          set -eu
+          for f in tests/*.js; do
+            node --check "$f"
+          done
+          node --test tests/*.test.js
+
   build:
     name: ${{ matrix.channel }} ${{ matrix.arch }}
-    needs: [resolve, check]
+    needs: [resolve, check, check-luci-connectivityd]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -649,6 +701,22 @@ jobs:
 
           grep -E '^PKG_(NAME|VERSION|RELEASE)' feed/net/connectivityd/Makefile
 
+      - name: Assemble luci-app-connectivityd
+        env:
+          BUILD_SERIAL: ${{ github.run_number }}
+        run: |
+          set -eux
+          mkdir -p feed/luci
+          cp -r luci-app-connectivityd feed/luci/luci-app-connectivityd
+
+          grep -q '^PKG_RELEASE:=' feed/luci/luci-app-connectivityd/Makefile
+          sed -i "s/^PKG_RELEASE:=.*/PKG_RELEASE:=${BUILD_SERIAL}/" feed/luci/luci-app-connectivityd/Makefile
+          grep -qx "PKG_RELEASE:=${BUILD_SERIAL}" feed/luci/luci-app-connectivityd/Makefile
+
+          rm -rf feed/luci/luci-app-connectivityd/tests
+
+          grep -E '^PKG_(NAME|VERSION|RELEASE)' feed/luci/luci-app-connectivityd/Makefile
+
       # A dependency on a package that only this feed can supply has to be met
       # by this feed, and nothing downstream says so when it is not. The SDK
       # builds a package whose dependency does not exist, the index is written
@@ -669,7 +737,7 @@ jobs:
       - name: Check the dependencies between the feed's own packages
         run: |
           set -eu
-          own="hysteria2-ppp luci-proto-hysteria ppp-multilink connectivityd"
+          own="hysteria2-ppp luci-proto-hysteria ppp-multilink connectivityd luci-app-connectivityd"
 
           grep -rhE --include=Makefile '^[[:space:]]*DEPENDS[[:space:]]*[:+]?=' feed > /tmp/depends || true
           grep -rhE --include=Makefile '^define Package/[A-Za-z0-9._+-]+[[:space:]]*$' feed \
@@ -718,7 +786,7 @@ jobs:
           ARCH: ${{ matrix.arch }}-${{ env.OPENWRT_VERSION }}
           FEED_DIR: ${{ github.workspace }}/feed
           FEEDNAME: hysteria
-          PACKAGES: hysteria2-ppp luci-proto-hysteria ppp connectivityd
+          PACKAGES: hysteria2-ppp luci-proto-hysteria ppp connectivityd luci-app-connectivityd
           INDEX: 1
           V: s
           PRIVATE_KEY: ${{ secrets.FEED_SIGNING_KEY }}
@@ -735,7 +803,7 @@ jobs:
           out="bin/packages/${{ matrix.arch }}/hysteria"
           ls -la "$out"
           missing=0
-          for pkg in hysteria2-ppp luci-proto-hysteria ppp-multilink connectivityd; do
+          for pkg in hysteria2-ppp luci-proto-hysteria ppp-multilink connectivityd luci-app-connectivityd; do
             if ! ls "$out"/${pkg}-*.apk >/dev/null 2>&1; then
               echo "::error::${pkg} is missing from the ${{ matrix.channel }} feed for ${{ matrix.arch }}"
               missing=1
