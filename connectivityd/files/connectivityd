@@ -384,7 +384,6 @@ function load_config() {
 	c.quality_fair_jitter_ms = gnum('quality_fair_jitter_ms', 80);
 	c.quality_fair_loss_pct = gnum('quality_fair_loss_pct', 5);
 
-	c.hotplug = gbool('hotplug', true);
 	c.history_size = gnum('history_size', HISTORY_DEFAULT);
 
 	if (c.history_size > HISTORY_MAX) {
@@ -1006,8 +1005,6 @@ function next_hotplug() {
 }
 
 function run_hotplug(u, repeat) {
-	if (!cfg.hotplug)
-		return;
 	if (!fs.stat(HOTPLUG_CALL))
 		return;
 
@@ -1570,79 +1567,118 @@ function run_http_probe(u, cyc, spec, done) {
 }
 
 function run_tcp_probe(u, cyc, spec, done) {
-	if (!CURL) {
+	if (!sock_mod || type(uloop.handle) != 'function') {
 		done({ exit: 127, remote_ip: null, quality: null });
 		return;
 	}
 
-	let f = probe_files(u, cyc);
-	remove_probe_files(f);
-
 	let rtype = record_type(u, spec);
 
 	resolve(u, cyc, spec.host, rtype, function(addr) {
-		let target = addr != null ? addr : spec.host;
-		let host_url = (index(target, ':') >= 0) ? ('[' + target + ']') : target;
-		let url = sprintf('http://%s:%d/', host_url, spec.port);
+		let target = addr;
 
-		let vals = [];
-		let toks = [ 'exec', '"$CURLBIN"' ];
-		function arg(v) {
-			push(vals, '' + v);
-			return sprintf('"$%d"', length(vals));
+		if (target == null && is_ip_literal(spec.host))
+			target = spec.host;
+
+		if (target == null && type(sock_mod.addrinfo) == 'function') {
+			let want_af = (spec.family == '6') ? sock_mod.AF_INET6
+				: ((spec.family == '4') ? sock_mod.AF_INET : null);
+			let hints = { socktype: sock_mod.SOCK_STREAM };
+			if (want_af != null)
+				hints.family = want_af;
+			let ai = sock_mod.addrinfo(spec.host, sprintf('%d', spec.port), hints);
+			if (type(ai) == 'array') {
+				for (let ent in ai) {
+					let ip = (ent && ent.addr) ? ent.addr.address : null;
+					let fam = cl.family_of(ip);
+					if (ip != null && ((fam == '4' && u.has4) || (fam == '6' && u.has6))) {
+						target = ip;
+						break;
+					}
+				}
+			}
 		}
 
-		push(toks, '--silent', '--globoff', '--connect-only', '--noproxy', "'*'");
-		if (spec.family == '4')
-			push(toks, '-4');
-		else if (spec.family == '6')
-			push(toks, '-6');
+		if (target == null) {
+			done({ exit: 6, remote_ip: null, quality: null });
+			return;
+		}
 
-		push(toks, '--interface', arg('if!' + u.device));
-		push(toks, '--connect-timeout', arg(sprintf('%d', cfg.connect_timeout)));
-		push(toks, '--max-time', arg(sprintf('%d', cfg.timeout)));
-		push(toks, '--write-out', "'000 %{remote_ip} %{time_namelookup} %{time_connect} 0 0 %{time_total}'");
-		push(toks, arg(url));
+		let tfam = cl.family_of(target);
+		if ((tfam == '4' && !u.has4) || (tfam == '6' && !u.has6)) {
+			done({ exit: 7, remote_ip: target, quality: null });
+			return;
+		}
 
-		let script = join(' ', toks) + ' > ' + arg(f.meta) + ' 2>/dev/null';
-		let args = [ '-c', script, 'connectivity-tcp' ];
-		for (let v in vals)
-			push(args, v);
+		let domain = (tfam == '6') ? sock_mod.AF_INET6 : sock_mod.AF_INET;
+		let sock = sock_mod.create(domain, sock_mod.SOCK_STREAM | sock_mod.SOCK_NONBLOCK, 0);
+		if (!sock) {
+			done({ exit: 2, remote_ip: target, quality: null });
+			return;
+		}
 
-		let env = { PATH: CHILD_ENV.PATH, CURLBIN: CURL };
-		let started = null;
+		if (sock_mod.SO_BINDTODEVICE != null && u.device != null) {
+			if (!sock.setopt(sock_mod.SOL_SOCKET, sock_mod.SO_BINDTODEVICE, u.device)) {
+				sock.close();
+				done({ exit: 45, remote_ip: target, quality: null });
+				return;
+			}
+		}
 
-		try {
-			started = uloop.process('/bin/sh', args, env, function(code) {
-				let result;
-				try {
-					let ec = exit_code(code);
-					let parsed = cl.parse_curl_meta(fs.readfile(f.meta, 256), false);
-					let q = null;
-					if (parsed.quality)
-						q = { dns_ms: parsed.quality.dns_ms, tcp_ms: parsed.quality.tcp_ms, total_ms: parsed.quality.total_ms };
-					result = {
-						exit: ec,
-						remote_ip: parsed.remote_ip || (is_ip_literal(target) ? target : null),
-						quality: q
-					};
-				}
-				catch (e) {
-					result = { exit: 2, remote_ip: null, quality: null };
-				}
+		let t0 = now_ms();
+		let finished = false;
+		let handle = null;
+		let timer = null;
 
-				remove_probe_files(f);
-				if (!cycle_live(u, cyc))
-					return;
-				done(result);
+		function finish(code) {
+			if (finished)
+				return;
+			finished = true;
+			if (timer) {
+				timer.cancel();
+				timer = null;
+			}
+			if (handle) {
+				handle.delete();
+				handle = null;
+			}
+			sock.close();
+
+			if (!cycle_live(u, cyc))
+				return;
+
+			let t1 = now_ms();
+			let tcp_ms = (code == 0 && t0 != null && t1 != null && t1 >= t0) ? (t1 - t0) : null;
+			done({
+				exit: code,
+				remote_ip: target,
+				quality: tcp_ms != null ? { tcp_ms: tcp_ms, total_ms: tcp_ms } : null
 			});
 		}
-		catch (e) {
-			log_err(sprintf('%s: cannot run tcp probe: %s', u.name, e));
+
+		let ok = sock.connect({ address: target, port: spec.port });
+		if (ok) {
+			finish(0);
+			return;
 		}
 
-		if (!started)
-			done({ exit: 2, remote_ip: null, quality: null });
+		let errnum = (type(sock_mod.error) == 'function') ? sock_mod.error(true) : null;
+		let errstr = (type(sock_mod.error) == 'function') ? sock_mod.error() : '';
+		if (errnum != 115 && errnum != 36 && !match('' + errstr, /in progress/i)) {
+			finish(7);
+			return;
+		}
+
+		handle = uloop.handle(sock, function(events) {
+			let soerr = (type(sock.getopt) == 'function' && sock_mod.SO_ERROR != null)
+				? sock.getopt(sock_mod.SOL_SOCKET, sock_mod.SO_ERROR)
+				: 0;
+			finish((soerr == null || soerr == 0) ? 0 : 7);
+		}, uloop.ULOOP_WRITE);
+
+		timer = uloop.timer(cfg.connect_timeout * 1000, function() {
+			finish(28);
+		});
 	});
 }
 
@@ -1781,7 +1817,7 @@ function run_dns_probe(u, cyc, spec, done) {
 		}
 
 		let t0 = now_ms();
-		let sent = sock.sendto(query, { address: server, port: 53 });
+		let sent = sock.send(query, 0, { address: server, port: 53 });
 		if (sent == null) {
 			sock.close();
 			done({ exit: 28, replies: [], dns_ms: null, family: rtype == 'AAAA' ? '6' : '4' });
@@ -2180,14 +2216,20 @@ step_cycle = function(u) {
 			step_cycle(u);
 		}
 
-		if (spec.type == 'ping')
-			run_ping_probe(u, cyc, spec, on_done);
-		else if (spec.type == 'dns')
-			run_dns_probe(u, cyc, spec, on_done);
-		else if (spec.type == 'tcp')
-			run_tcp_probe(u, cyc, spec, on_done);
-		else
-			run_http_probe(u, cyc, spec, on_done);
+		try {
+			if (spec.type == 'ping')
+				run_ping_probe(u, cyc, spec, on_done);
+			else if (spec.type == 'dns')
+				run_dns_probe(u, cyc, spec, on_done);
+			else if (spec.type == 'tcp')
+				run_tcp_probe(u, cyc, spec, on_done);
+			else
+				run_http_probe(u, cyc, spec, on_done);
+		}
+		catch (e) {
+			log_err(sprintf('%s: probe %s failed to start: %s', u.name, spec.name, e));
+			on_done({ exit: 2, remote_ip: null, quality: null, replies: [] });
+		}
 
 		return;
 	}
@@ -3021,6 +3063,8 @@ function method_history(req) {
 function method_recheck(req) {
 	let a = req.args || {};
 	let only = (type(a.uplink) == 'string' && a.uplink != '') ? a.uplink : null;
+	let src = (type(a.source) == 'string' && valid_name(a.source)) ? a.source : null;
+	let trig = (src == 'manual') ? 'manual' : (src != null ? 'recheck:' + src : 'recheck');
 	let out = [];
 	let t = now();
 
@@ -3049,7 +3093,7 @@ function method_recheck(req) {
 		u.last_recheck = t;
 		u.streak = 0;
 
-		if (start_cycle(u, 'recheck'))
+		if (start_cycle(u, trig))
 			push(out, { uplink: name, ok: true, reason: 'started' });
 		else
 			push(out, { uplink: name, ok: false, reason: u.state == cl.NONE ? 'no_route' : 'not_started' });
@@ -3351,7 +3395,7 @@ function publish() {
 			},
 			recheck: {
 				call: method_recheck,
-				args: { uplink: '', ubus_rpc_session: '' }
+				args: { uplink: '', source: '', ubus_rpc_session: '' }
 			},
 			signal: {
 				call: method_signal,

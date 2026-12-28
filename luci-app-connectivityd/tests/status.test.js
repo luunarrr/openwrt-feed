@@ -181,7 +181,7 @@ function bodyRows(table) {
 	});
 }
 
-test('renders schema 2 summary, link quality, Target x Method matrix (with DNS poisoned + addon LAC), and transition history with trigger', async function() {
+test('renders schema 2 summary, split IPv4/IPv6 without Reason column, matrix without built-in badge, and transition history without descriptive prose', async function() {
 	const hostile = '<img src=x onerror=alert(1)>';
 	const st = sampleStatus();
 	st.uplinks.wan.matrix['hysteria:hy/lac-1'].label = hostile;
@@ -190,26 +190,32 @@ test('renders schema 2 summary, link quality, Target x Method matrix (with DNS p
 	await settle();
 
 	const txt = dom.visibleText(p.root);
-	assert.match(txt, /Filtered \(DNS poisoned\)/);
-	assert.match(txt, /DNS poisoning active on: wan/);
+	assert.match(txt, /Filtered/);
+	assert.match(txt, /DNS poisoned: wan/);
+	assert.doesNotMatch(txt, /Live per-uplink connectivity|Updates every 3 seconds|Internet confirmed|built-in/);
 
 	const tables = dom.byTag(p.root, 'table');
 	assert.equal(tables.length, 3); // uplinks + wan matrix + history
 
+	const uHeaders = dom.byTag(dom.byTag(tables[0], 'tr')[0], 'th').map(function(th) { return dom.visibleText(th).trim(); });
+	assert.deepEqual(uHeaders, [ 'Uplink', 'Device', 'State', 'Link quality', 'IPv4', 'IPv6', 'Age', 'Re-check' ]);
+
 	const uRows = bodyRows(tables[0]);
 	assert.equal(uRows.length, 1);
 	assert.match(uRows[0][3], /Good.*RTT 14\.5 ms/);
+	assert.equal(uRows[0][4], 'Filtered');
+	assert.equal(uRows[0][5], 'None');
 
 	const mRows = bodyRows(tables[1]);
-	assert.equal(mRows.length, 2); // built-in Global first, then addon LAC
-	assert.match(mRows[0][0], /Global.*built-in/);
+	assert.equal(mRows.length, 2); // Global first, then addon LAC
+	assert.equal(mRows[0][0], 'Globalglobal');
 	assert.match(mRows[0][4], /Poisoned/);
 	assert.match(mRows[0][5], /14\.5 ms/);
 	assert.match(mRows[1][0], /<img src=x onerror=alert\(1\)>.*hysteria:hy/);
 
 	const hRows = bodyRows(tables[2]);
 	assert.equal(hRows.length, 2);
-	assert.match(hRows[0][2], /Internet confirmed →\s+Filtered \(DNS poisoned\).*global/);
+	assert.match(hRows[0][2], /Full →\s+Filtered.*global/);
 	assert.equal(hRows[0][4], 'Signal (hysteria/link_down)');
 	assert.equal(hRows[0][6], '#4');
 
@@ -229,7 +235,7 @@ test('transition history filters by uplink and filtered state', async function()
 
 	p.uplinkSelect.change('__global__');
 	assert.equal(bodyRows(histTable).length, 0);
-	assert.match(dom.visibleText(p.root), /No transitions match the selected filter/);
+	assert.match(dom.visibleText(p.root), /No matching transitions/);
 });
 
 test('handles loading timeout, absent daemon, and recheck ACL cleanly', async function(t) {
@@ -240,13 +246,13 @@ test('handles loading timeout, absent daemon, and recheck ACL cleanly', async fu
 		'connectivity.history': noAnswer,
 		'session.access': noAnswer
 	});
-	assert.match(dom.visibleText(hang.root), /Loading connectivity status/);
+	assert.match(dom.visibleText(hang.root), /Loading/);
 	t.mock.timers.tick(10000);
 	await settle();
-	assert.match(dom.visibleText(hang.root), /The connectivity status could not be read/);
+	assert.match(dom.visibleText(hang.root), /Status unavailable/);
 
 	const denied = open({ 'session.access': { access: false } });
 	await settle();
 	assert.equal(dom.byTag(denied.root, 'button').length, 0);
-	assert.match(dom.visibleText(denied.root), /not permitted for this login/);
+	assert.match(dom.visibleText(denied.root), /Not permitted/);
 });

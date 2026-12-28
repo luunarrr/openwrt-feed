@@ -6,7 +6,7 @@
 
 var SCHEMA = 2;
 var CALL_LIMIT_MS = 10000;
-var NOT_KNOWN = _('not known');
+var NOT_KNOWN = '-';
 
 var callStatus = rpc.declare({
 	object: 'connectivity',
@@ -37,7 +37,7 @@ var callTargets = rpc.declare({
 var callRecheck = rpc.declare({
 	object: 'connectivity',
 	method: 'recheck',
-	params: [ 'uplink' ],
+	params: [ 'uplink', 'source' ],
 	nobatch: true
 });
 
@@ -69,14 +69,14 @@ var METHOD_LABELS = {
 };
 
 var STATES = {
-	unknown: _('No measurement'),
-	none: _('No route to probe'),
-	limited: _('Link works, internet does not'),
-	poisoned: _('DNS poisoned'),
-	portal: _('Captive portal'),
-	chinamainland: _('China mainland only'),
-	filtered: _('Filtered (DNS poisoned)'),
-	full: _('Internet confirmed')
+	unknown: _('Unknown'),
+	none: _('None'),
+	limited: _('Limited'),
+	poisoned: _('Poisoned'),
+	portal: _('Portal'),
+	chinamainland: _('China only'),
+	filtered: _('Filtered'),
+	full: _('Full')
 };
 
 var STATE_ORDER = [ 'full', 'filtered', 'chinamainland', 'portal', 'poisoned', 'limited', 'none', 'unknown' ];
@@ -103,64 +103,57 @@ var ALERT_CLASS = {
 	none: 'danger'
 };
 
-var ADVICE = {
-	none: _('Bring the uplink up or give it a default route.'),
-	portal: _('Log in to the captive portal from a device behind the router.'),
-	limited: _('The network beyond this uplink does not reach the internet; check the WAN connection or wait for recovery.'),
-	poisoned: _('Plaintext DNS on this uplink is returning forged answers; use encrypted DNS or a tunnel for external lookups.'),
-	filtered: _('Global web endpoints are reachable, while plaintext DNS is poisoned (typical of on-path DNS injection).'),
-	chinamainland: _('Domestic sites in mainland China are reachable, while international web probes failed.')
-};
+var ADVICE = {};
 
 var REASONS = {
-	ok: _('probe succeeded'),
-	startup: _('the daemon started and the first check has not finished'),
-	interface_up: _('the interface came up and the check has not finished'),
-	device_changed: _('the device changed'),
-	route_changed: _('the route changed'),
-	curl_missing: _('the daemon cannot measure: curl is not installed'),
-	bind_failed: _('the daemon cannot measure: it could not bind to the uplink'),
-	no_probe: _('the daemon cannot measure: no usable probe or no uplink is configured'),
-	no_status: _('the daemon cannot measure: a probe gave no status'),
-	probe_unsupported: _('the daemon cannot measure: the probe is not supported'),
-	probe_broken: _('the daemon cannot measure: the probe could not be run'),
-	probe_url_malformed: _('the daemon cannot measure: the probe address is malformed'),
-	probe_write_failed: _('the daemon cannot measure: it could not write the probe files'),
-	probe_read_failed: _('the daemon cannot measure: it could not read the probe result'),
-	probe_no_memory: _('the daemon cannot measure: not enough memory'),
-	probe_stalled: _('the daemon cannot measure: the check did not finish in time'),
-	interface_down: _('the interface is down'),
-	no_device: _('the interface has no device'),
-	no_default_route: _('the uplink has no default route'),
-	no_uplink: _('no uplink is known'),
-	portal_redirect: _('the probe was redirected'),
-	portal_auth: _('the network asked for authentication'),
-	portal_body: _('the probe got a page that is not the expected one'),
-	portal_address: _('the probe was answered from a private portal address'),
-	portal_oversized: _('the probe got a reply that is too large'),
-	portal_redirect_loop: _('the probe was redirected in a loop'),
-	dns_poisoned_race: _('conflicting DNS replies arrived for the same query (on-path DNS injection)'),
-	dns_poisoned_bogon: _('DNS resolved a public hostname to a private or bogon address'),
-	dns_poisoned_hijack: _('NXDOMAIN canary resolved to an address (DNS hijacking)'),
-	dns_poisoned_mismatch: _('DNS answer fell outside the expected IP ranges'),
-	dns_timeout: _('DNS probe timed out'),
-	dns_failed: _('DNS probe returned an error'),
-	dns: _('the name of the probe server did not resolve'),
-	connect: _('the connection to the probe server failed'),
-	timeout: _('the probe timed out'),
-	tls: _('a TLS failure'),
-	reset: _('the connection was reset'),
-	empty_reply: _('the probe server sent an empty reply'),
-	http_error: _('the probe server answered with an HTTP error'),
-	ping_failed: _('no ICMP echo reply'),
-	probe_failed: _('the probe failed on the wire')
+	ok: _('OK'),
+	startup: _('Startup'),
+	interface_up: _('Interface up'),
+	device_changed: _('Device changed'),
+	route_changed: _('Route changed'),
+	curl_missing: _('curl missing'),
+	bind_failed: _('Bind failed'),
+	no_probe: _('No probe'),
+	no_status: _('No status'),
+	probe_unsupported: _('Unsupported probe'),
+	probe_broken: _('Probe error'),
+	probe_url_malformed: _('Malformed URL'),
+	probe_write_failed: _('Write error'),
+	probe_read_failed: _('Read error'),
+	probe_no_memory: _('Out of memory'),
+	probe_stalled: _('Timed out'),
+	interface_down: _('Interface down'),
+	no_device: _('No device'),
+	no_default_route: _('No default route'),
+	no_uplink: _('No uplink'),
+	portal_redirect: _('Portal redirect'),
+	portal_auth: _('Portal auth'),
+	portal_body: _('Portal body'),
+	portal_address: _('Portal IP'),
+	portal_oversized: _('Response too large'),
+	portal_redirect_loop: _('Redirect loop'),
+	dns_poisoned_race: _('DNS race injection'),
+	dns_poisoned_bogon: _('DNS bogon'),
+	dns_poisoned_hijack: _('DNS hijack'),
+	dns_poisoned_mismatch: _('DNS IP mismatch'),
+	dns_timeout: _('DNS timeout'),
+	dns_failed: _('DNS error'),
+	dns: _('DNS failed'),
+	connect: _('Connect failed'),
+	timeout: _('Timeout'),
+	tls: _('TLS error'),
+	reset: _('Reset'),
+	empty_reply: _('Empty reply'),
+	http_error: _('HTTP error'),
+	ping_failed: _('Ping failed'),
+	probe_failed: _('Probe failed')
 };
 
 var RECHECK_REASONS = {
-	started: _('a new full check has started'),
-	running: _('a check is already running'),
-	no_route: _('no check started: the uplink is down or has no default route'),
-	not_started: _('no check started: no usable probe is configured')
+	started: _('started'),
+	running: _('already running'),
+	no_route: _('no route'),
+	not_started: _('no probe configured')
 };
 
 var QUALITY_GRADES = {
@@ -480,28 +473,32 @@ function cellTooltip(label, method, cell, uptime) {
 
 function triggerText(trigger) {
 	if (typeof trigger != 'string' || trigger == '')
-		return _('probe');
+		return _('Probe');
+	if (trigger == 'manual' || trigger == 'recheck:manual')
+		return _('Manual');
+	if (trigger.indexOf('recheck:') == 0)
+		return _('Re-check (%s)').format(trigger.substring(8));
+	if (trigger == 'recheck')
+		return _('Re-check');
 	if (trigger.indexOf('signal:') == 0)
 		return _('Signal (%s)').format(trigger.substring(7));
 	if (trigger == 'periodic_ping')
-		return _('Ongoing ping escalation');
+		return _('Periodic ping');
 	if (trigger == 'periodic_https')
-		return _('Periodic HTTPS escalation');
+		return _('Periodic HTTPS');
 	if (trigger.indexOf('periodic_') == 0)
 		return _('Periodic %s').format(trigger.substring(9));
-	if (trigger == 'recheck')
-		return _('Manual re-check');
 	if (trigger == 'interface_up' || trigger == 'netifd' || trigger == 'route_changed' || trigger == 'device_changed')
-		return _('Interface event');
+		return _('Interface');
 	if (trigger == 'timer')
-		return _('Scheduled retry');
+		return _('Retry');
 	return trigger;
 }
 
 function staleText(f, lastGood) {
 	return isFigure(lastGood)
-		? _('%s The information below is the last good answer, received at %s, and may be out of date. The page tries again automatically.').format(f.text, clock(lastGood))
-		: _('%s No answer has been received yet. The page tries again automatically.').format(f.text);
+		? _('%s (last good: %s)').format(f.text, clock(lastGood))
+		: f.text;
 }
 
 function guarded(work, report) {
@@ -633,7 +630,7 @@ return baseclass.extend({
 
 	recheck: function(uplink) {
 		return ask(function() {
-			return callRecheck(uplink == null ? undefined : uplink);
+			return callRecheck(uplink == null ? undefined : uplink, 'manual');
 		}, 'connectivity', ABSENT_CONNECTIVITY, null).then(function(a) {
 			if (a.fault)
 				return { ok: false, at: a.at, fault: a.fault };

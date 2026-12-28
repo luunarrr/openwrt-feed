@@ -3,17 +3,6 @@
 		"title": "Connectivity",
 		"order": 31,
 		"action": {
-			"type": "firstchild"
-		},
-		"depends": {
-			"acl": [ "luci-app-connectivityd-status" ]
-		}
-	},
-
-	"admin/status/connectivity/status": {
-		"title": "Overview",
-		"order": 10,
-		"action": {
 			"type": "view",
 			"path": "connectivity/status"
 		},
@@ -22,9 +11,9 @@
 		}
 	},
 
-	"admin/status/connectivity/config": {
-		"title": "Settings",
-		"order": 20,
+	"admin/network/connectivity": {
+		"title": "Connectivity",
+		"order": 55,
 		"action": {
 			"type": "view",
 			"path": "connectivity/config"

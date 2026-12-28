@@ -24,6 +24,10 @@ test('config view builds schema-2 Map with per-method periodic intervals, DNS ra
 	assert.ok(globals.options.signal_debounce_ms);
 	assert.ok(globals.options.quality_good_rtt_ms);
 	assert.ok(globals.options.history_size);
+	assert.equal(globals.options.hotplug, undefined);
+
+	assert.equal(map.sections[1].args[1], 'Global Targets');
+	assert.equal(map.sections[3].args[1], 'Probes');
 
 	const probes = map.sections[3];
 	assert.ok(probes.options.periodic);

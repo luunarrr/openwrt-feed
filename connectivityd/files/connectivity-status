@@ -213,10 +213,12 @@ for name in $names; do
 		g_https=$(jf "$base.matrix.global.methods.https.state")
 		g_dns=$(jf "$base.matrix.global.methods.dns.state")
 		g_ping=$(jf "$base.matrix.global.methods.ping.state")
+		g_tcp=$(jf "$base.matrix.global.methods.tcp.state")
 		cn_http=$(jf "$base.matrix.chinamainland.methods.http.state")
 		cn_https=$(jf "$base.matrix.chinamainland.methods.https.state")
 		cn_dns=$(jf "$base.matrix.chinamainland.methods.dns.state")
 		cn_ping=$(jf "$base.matrix.chinamainland.methods.ping.state")
+		cn_tcp=$(jf "$base.matrix.chinamainland.methods.tcp.state")
 	else
 		vals=$(
 			state= device= family4= family6= since= reason= portal_host=
@@ -238,7 +240,7 @@ for name in $names; do
 		q_grade=$(printf '%s' "$vals" | sed -n 8p)
 		q_rtt=$(printf '%s' "$vals" | sed -n 9p)
 		q_loss=$(printf '%s' "$vals" | sed -n 10p)
-		g_http= g_https= g_dns= g_ping= cn_http= cn_https= cn_dns= cn_ping=
+		g_http= g_https= g_dns= g_ping= g_tcp= cn_http= cn_https= cn_dns= cn_ping= cn_tcp=
 
 		age=
 		if [ -n "$since" ]; then
@@ -261,11 +263,11 @@ for name in $names; do
 
 	print_row "$name" "$device" "$state" "$qual" "$family4" "$family6" "$(duration "$age")" "$note"
 
-	if [ -n "$g_http$g_https$g_dns$g_ping$cn_http$cn_https$cn_dns$cn_ping" ]; then
+	if [ -n "$g_http$g_https$g_dns$g_ping$g_tcp$cn_http$cn_https$cn_dns$cn_ping$cn_tcp" ]; then
 		matrix_blocks="${matrix_blocks}
 matrix ($name):
-  $(printf '%-14s http=%-9s https=%-9s dns=%-9s ping=%s' global "${g_http:--}" "${g_https:--}" "${g_dns:--}" "${g_ping:--}")
-  $(printf '%-14s http=%-9s https=%-9s dns=%-9s ping=%s' chinamainland "${cn_http:--}" "${cn_https:--}" "${cn_dns:--}" "${cn_ping:--}")"
+  $(printf '%-14s http=%-9s https=%-9s dns=%-9s ping=%-9s tcp=%s' global "${g_http:--}" "${g_https:--}" "${g_dns:--}" "${g_ping:--}" "${g_tcp:--}")
+  $(printf '%-14s http=%-9s https=%-9s dns=%-9s ping=%-9s tcp=%s' chinamainland "${cn_http:--}" "${cn_https:--}" "${cn_dns:--}" "${cn_ping:--}" "${cn_tcp:--}")"
 	fi
 
 	any=1

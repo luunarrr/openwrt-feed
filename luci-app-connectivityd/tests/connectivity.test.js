@@ -72,14 +72,20 @@ test('fetchHistory, fetchTargets, and sendSignal handle schema 2 and faults', as
 	assert.equal(unsup.fault.kind, 'unsupported');
 });
 
-test('quality helpers, DNS poisoned vocabulary, triggers, and filterTransitions', function() {
+test('quality helpers, concise state labels, triggers, and filterTransitions', function() {
 	const conn = harness.loadShared(harness.stage());
 
-	assert.equal(conn.stateText('filtered'), 'Filtered (DNS poisoned)');
-	assert.equal(conn.stateText('poisoned'), 'DNS poisoned');
+	assert.equal(conn.stateText('full'), 'Full');
+	assert.equal(conn.stateText('filtered'), 'Filtered');
+	assert.equal(conn.stateText('poisoned'), 'Poisoned');
+	assert.equal(conn.stateText('portal'), 'Portal');
+	assert.equal(conn.stateText('chinamainland'), 'China only');
+	assert.equal(conn.stateText('limited'), 'Limited');
+	assert.equal(conn.stateText('none'), 'None');
+	assert.equal(conn.stateText('unknown'), 'Unknown');
 	assert.equal(conn.severity('poisoned'), 'poison');
 	assert.equal(conn.severity('filtered'), 'poison');
-	assert.match(conn.reasonText('dns_poisoned_race'), /conflicting DNS replies/);
+	assert.equal(conn.reasonText('dns_poisoned_race'), 'DNS race injection');
 
 	assert.equal(conn.qualityGradeText('good'), 'Good');
 	assert.equal(conn.qualitySeverity('poor'), 'bad');
@@ -87,8 +93,12 @@ test('quality helpers, DNS poisoned vocabulary, triggers, and filterTransitions'
 
 	assert.equal(conn.cellMetricText('dns', { state: 'poisoned' }), 'Poisoned');
 	assert.equal(conn.cellMetricText('ping', { state: 'full', quality: { rtt_ms: 14.2, loss_pct: 5 } }), '14.2 ms · 5%');
+	assert.equal(conn.triggerText('manual'), 'Manual');
+	assert.equal(conn.triggerText('recheck:manual'), 'Manual');
+	assert.equal(conn.triggerText('recheck:hysteria'), 'Re-check (hysteria)');
+	assert.equal(conn.triggerText('recheck'), 'Re-check');
 	assert.equal(conn.triggerText('signal:hysteria/link_down'), 'Signal (hysteria/link_down)');
-	assert.equal(conn.triggerText('periodic_ping'), 'Ongoing ping escalation');
+	assert.equal(conn.triggerText('periodic_ping'), 'Periodic ping');
 
 	const list = [
 		{ seq: 3, uplink: null, to: 'unknown' },

@@ -4,17 +4,14 @@
 'require dom';
 'require connectivity as conn';
 
-/* Overview, Target x Method Matrix, Link Quality, and Transition History view
- * for connectivityd (schema 2). */
-
 var UPLINK_COLUMNS = {
 	uplink: _('Uplink'),
 	device: _('Device'),
 	state: _('State'),
 	quality: _('Link quality'),
-	families: _('IPv4 / IPv6'),
-	reason: _('Reason'),
-	age: _('In state / Last probe'),
+	v4: _('IPv4'),
+	v6: _('IPv6'),
+	age: _('Age'),
 	action: _('Re-check')
 };
 
@@ -32,18 +29,20 @@ var HISTORY_COLUMNS = {
 	time: _('Time'),
 	uplink: _('Uplink'),
 	transition: _('Transition'),
-	duration: _('Previous duration'),
+	duration: _('Duration'),
 	trigger: _('Trigger'),
-	reason: _('Reason & details'),
+	reason: _('Reason'),
 	gen: _('Gen')
 };
 
 function alertBox(cls, head, lines) {
 	var children = [ E('strong', {}, [ head ]) ];
 
-	lines.forEach(function(line) {
-		children.push(E('br'));
-		children.push(line);
+	(lines || []).forEach(function(line) {
+		if (line) {
+			children.push(E('br'));
+			children.push(line);
+		}
 	});
 
 	return E('div', { 'class': 'alert-message ' + cls }, children);
@@ -83,7 +82,7 @@ function stateBadge(state, probing, probeMode) {
 
 	if (probing === true) {
 		nodes.push(' · ');
-		nodes.push(probeMode == 'periodic' ? _('periodic probe') : _('checking now'));
+		nodes.push(probeMode == 'periodic' ? _('probing') : _('checking'));
 	}
 
 	return nodes;
@@ -105,38 +104,19 @@ function qualityNodes(q) {
 	];
 }
 
-function familyNodes(families) {
-	var f = L.isObject(families) ? families : {};
-
-	return [
-		E('div', { 'class': 'conn-fam-line' }, [
-			E('span', { 'class': 'conn-fam-tag' }, [ 'v4' ]), ' ',
-			stateLed(f['4']), ' ', conn.stateText(f['4'])
-		]),
-		E('div', { 'class': 'conn-fam-line' }, [
-			E('span', { 'class': 'conn-fam-tag' }, [ 'v6' ]), ' ',
-			stateLed(f['6']), ' ', conn.stateText(f['6'])
-		])
-	];
+function familyCell(state) {
+	return [ stateLed(state), ' ', conn.stateText(state) ];
 }
 
 function recheckResult(reply, name) {
 	var started = false;
 
-	if (!reply.ok && (reply.fault.kind == 'absent' || reply.fault.kind == 'denied'))
-		return alertBox('danger', _('The re-check did not start'), [ reply.fault.text ]);
-
 	if (!reply.ok)
-		return alertBox('danger', _('No usable answer to the re-check request'), [
-			reply.fault.text,
-			_('It is not known if a check started; the table shows "checking now" if it did.')
-		]);
+		return alertBox('danger', _('Re-check failed'), [ reply.fault.text ]);
 
 	if (!reply.results.length)
-		return alertBox('warning', _('Re-check request answered at %s').format(conn.clock(reply.at)), [
-			name == null
-				? _('connectivityd has no uplink to check.')
-				: _('connectivityd does not measure an uplink named %s now.').format(name)
+		return alertBox('warning', _('Re-check (%s)').format(conn.clock(reply.at)), [
+			name == null ? _('No uplinks') : _('%s not found').format(name)
 		]);
 
 	reply.results.forEach(function(r) {
@@ -145,10 +125,8 @@ function recheckResult(reply, name) {
 	});
 
 	return alertBox(started ? 'info' : 'warning',
-		_('Re-check request answered at %s').format(conn.clock(reply.at)),
-		reply.results.map(conn.recheckText).concat(started
-			? [ _('The table updates automatically when the check finishes.') ]
-			: [ _('No new check started.') ]));
+		_('Re-check (%s)').format(conn.clock(reply.at)),
+		reply.results.map(conn.recheckText));
 }
 
 function drawRecheckButton(page, holder, btnState, target, idleLabel) {
@@ -157,7 +135,7 @@ function drawRecheckButton(page, holder, btnState, target, idleLabel) {
 	if (page.may === false) {
 		if (btnState.button !== null || btnState.label === null) {
 			btnState.button = null;
-			btnState.label = _('not permitted for this login');
+			btnState.label = _('Not permitted');
 			dom.content(holder, [ btnState.label ]);
 		}
 		return;
@@ -187,7 +165,7 @@ function drawRecheckButton(page, holder, btnState, target, idleLabel) {
 function startRecheck(page, name) {
 	function failed(e) {
 		page.busy = false;
-		dom.content(page.recheckResult, [ alertBox('danger', _('The re-check failed in the code of this page'), [ thrownText(e) ]) ]);
+		dom.content(page.recheckResult, [ alertBox('danger', _('Re-check failed'), [ thrownText(e) ]) ]);
 		drawAll(page);
 	}
 
@@ -197,9 +175,7 @@ function startRecheck(page, name) {
 	try {
 		page.busy = true;
 		page.target = name;
-		dom.content(page.recheckResult, [ progress(name == null
-			? _('Asking connectivityd to run a full check on every uplink…')
-			: _('Asking connectivityd to run a full check on %s…').format(name)) ]);
+		dom.content(page.recheckResult, [ progress(_('Checking…')) ]);
 		drawStatus(page);
 
 		conn.recheck(name).then(function(reply) {
@@ -221,15 +197,15 @@ function newUplinkRow(page, name) {
 		device: E('td', { 'class': 'td', 'data-title': UPLINK_COLUMNS.device }),
 		state: E('td', { 'class': 'td', 'style': 'white-space:nowrap', 'data-title': UPLINK_COLUMNS.state }),
 		quality: E('td', { 'class': 'td', 'data-title': UPLINK_COLUMNS.quality }),
-		families: E('td', { 'class': 'td', 'style': 'white-space:nowrap', 'data-title': UPLINK_COLUMNS.families }),
-		reason: E('td', { 'class': 'td', 'data-title': UPLINK_COLUMNS.reason }),
+		v4: E('td', { 'class': 'td', 'style': 'white-space:nowrap', 'data-title': UPLINK_COLUMNS.v4 }),
+		v6: E('td', { 'class': 'td', 'style': 'white-space:nowrap', 'data-title': UPLINK_COLUMNS.v6 }),
 		age: E('td', { 'class': 'td conn-num', 'data-title': UPLINK_COLUMNS.age }),
 		action: E('td', { 'class': 'td', 'data-title': UPLINK_COLUMNS.action }),
 		btnState: { button: null, label: null }
 	};
 
 	r.node = E('tr', { 'class': 'tr' }, [
-		r.uplink, r.device, r.state, r.quality, r.families, r.reason, r.age, r.action
+		r.uplink, r.device, r.state, r.quality, r.v4, r.v6, r.age, r.action
 	]);
 
 	return r;
@@ -237,46 +213,26 @@ function newUplinkRow(page, name) {
 
 function updateUplinkRow(page, r, u, docUptime) {
 	var uplinkNodes = [ E('code', {}, [ r.name ]) ],
-	    reasonNodes = [ conn.reasonText(u.reason) ],
-	    adv = conn.advice(u.state),
+	    f = L.isObject(u.families) ? u.families : {},
 	    ageNodes = [ conn.duration(u.age) ],
 	    probeAgo;
 
 	if (typeof u['interface'] == 'string' && u['interface'] != '' && u['interface'] != r.name)
-		uplinkNodes.push(E('div', { 'class': 'conn-sub' }, [ _('iface %s').format(u['interface']) ]));
-
-	if (typeof u.detail == 'string' && u.detail != '')
-		reasonNodes.push(' — ' + u.detail);
-
-	if (typeof u.portal_host == 'string' && u.portal_host != '')
-		reasonNodes.push(' · ' + _('portal host %s').format(u.portal_host));
-
-	if (u.dns_poisoned === true && u.state != 'filtered' && u.state != 'poisoned')
-		reasonNodes.push(E('div', { 'class': 'conn-sub' }, [
-			stateLed('poisoned'), ' ', _('DNS poisoning detected on this uplink')
-		]));
-
-	if (adv) {
-		reasonNodes.push(E('br'));
-		reasonNodes.push(adv);
-	}
+		uplinkNodes.push(E('div', { 'class': 'conn-sub' }, [ u['interface'] ]));
 
 	if (conn.isFigure(docUptime) && conn.isFigure(u.last_probe) && docUptime >= u.last_probe) {
 		probeAgo = conn.duration(docUptime - u.last_probe);
-		ageNodes.push(E('div', { 'class': 'conn-sub' }, [ _('probed %s ago').format(probeAgo) ]));
-	}
-	else if (u.last_probe === null) {
-		ageNodes.push(E('div', { 'class': 'conn-sub' }, [ _('not probed yet') ]));
+		ageNodes.push(E('div', { 'class': 'conn-sub' }, [ _('%s ago').format(probeAgo) ]));
 	}
 
 	dom.content(r.uplink, uplinkNodes);
 	dom.content(r.device, [ (typeof u.device == 'string' && u.device != '') ? u.device : conn.NOT_KNOWN ]);
 	dom.content(r.state, stateBadge(u.state, u.probing === true, u.probe_mode));
 	dom.content(r.quality, qualityNodes(u.quality));
-	dom.content(r.families, familyNodes(u.families));
-	dom.content(r.reason, reasonNodes);
+	dom.content(r.v4, familyCell(f['4']));
+	dom.content(r.v6, familyCell(f['6']));
 	dom.content(r.age, ageNodes);
-	drawRecheckButton(page, r.action, r.btnState, r.name, _('Check again'));
+	drawRecheckButton(page, r.action, r.btnState, r.name, _('Check'));
 }
 
 function sortTargetKeys(matrix) {
@@ -306,7 +262,7 @@ function matrixCardForUplink(uname, u, docUptime) {
 
 	if (!keys.length) {
 		return E('div', { 'class': 'conn-matrix-block' }, [
-			E('h4', {}, [ E('code', {}, [ uname ]), ' ', E('small', { 'class': 'conn-sub' }, [ _('— no probe matrix yet') ]) ])
+			E('h4', {}, [ E('code', {}, [ uname ]) ])
 		]);
 	}
 
@@ -314,18 +270,22 @@ function matrixCardForUplink(uname, u, docUptime) {
 		var row = matrix[tkey],
 		    label = (typeof row.label == 'string' && row.label != '') ? row.label : tkey,
 		    methods = L.isObject(row.methods) ? row.methods : {},
-		    groupBadge = row.builtin
-		    	? E('span', { 'class': 'conn-badge' }, [ _('built-in') ])
-		    	: E('span', { 'class': 'conn-badge conn-badge-addon' }, [ row.group || _('addon') ]),
-		    cells = [
-		    	E('td', { 'class': 'td', 'data-title': MATRIX_COLUMNS.target }, [
-		    		E('strong', {}, [ label ]), ' ', groupBadge,
-		    		(label != tkey) ? E('div', { 'class': 'conn-sub' }, [ tkey ]) : ''
-		    	]),
-		    	E('td', { 'class': 'td', 'style': 'white-space:nowrap', 'data-title': MATRIX_COLUMNS.state }, [
-		    		stateLed(row.state), ' ', conn.stateText(row.state)
-		    	])
-		    ];
+		    targetNodes = [ E('strong', {}, [ label ]) ],
+		    cells;
+
+		if (!row.builtin) {
+			targetNodes.push(' ');
+			targetNodes.push(E('span', { 'class': 'conn-badge conn-badge-addon' }, [ row.group || _('addon') ]));
+		}
+		if (label != tkey)
+			targetNodes.push(E('div', { 'class': 'conn-sub' }, [ tkey ]));
+
+		cells = [
+			E('td', { 'class': 'td', 'data-title': MATRIX_COLUMNS.target }, targetNodes),
+			E('td', { 'class': 'td', 'style': 'white-space:nowrap', 'data-title': MATRIX_COLUMNS.state }, [
+				stateLed(row.state), ' ', conn.stateText(row.state)
+			])
+		];
 
 		conn.METHODS.forEach(function(m) {
 			var cell = L.isObject(methods[m]) ? methods[m] : null;
@@ -365,7 +325,7 @@ function matrixCardForUplink(uname, u, docUptime) {
 }
 
 function drawSummary(page, doc, names) {
-	var okCount = 0, poisonedNames = [], metaParts = [], lines = [], adv = conn.advice(doc.global), head;
+	var okCount = 0, poisonedNames = [], metaParts = [], lines = [], head;
 
 	names.forEach(function(n) {
 		var u = doc.uplinks[n];
@@ -376,32 +336,25 @@ function drawSummary(page, doc, names) {
 	});
 
 	if (!names.length)
-		head = '%s — %s'.format(conn.stateText(doc.global), _('no active uplinks'));
+		head = '%s — %s'.format(conn.stateText(doc.global), _('no uplinks'));
 	else if (names.length == 1)
-		head = '%s — %s'.format(conn.stateText(doc.global), _('1 uplink monitored'));
+		head = conn.stateText(doc.global);
 	else
-		head = '%s — %d of %d uplinks reaching global web'.format(conn.stateText(doc.global), okCount, names.length);
-
-	lines.push(_('Reason: %s.').format(conn.reasonText(doc.global_reason)));
+		head = '%s — %d/%d'.format(conn.stateText(doc.global), okCount, names.length);
 
 	if (poisonedNames.length)
-		lines.push(_('DNS poisoning active on: %s.').format(poisonedNames.join(', ')));
-
-	if (adv)
-		lines.push(adv);
+		lines.push(_('DNS poisoned: %s').format(poisonedNames.join(', ')));
 
 	if (conn.isFigure(doc.global_age))
-		metaParts.push(_('In this state for %s').format(conn.duration(doc.global_age)));
+		metaParts.push(conn.duration(doc.global_age));
 	if (conn.isFigure(doc.generation))
-		metaParts.push(_('Generation #%d').format(doc.generation));
+		metaParts.push('#%d'.format(doc.generation));
 	if (conn.isFigure(doc.uptime))
-		metaParts.push(_('Router uptime %s').format(conn.duration(doc.uptime)));
-	if (typeof doc.instance == 'string' && doc.instance != '')
-		metaParts.push(_('Instance %s').format(doc.instance));
+		metaParts.push(_('Uptime %s').format(conn.duration(doc.uptime)));
 
 	dom.content(page.summaryBanner, [ alertBox(conn.alertClass(doc.global), head, lines) ]);
 	dom.content(page.summaryMeta, metaParts.length ? [ metaParts.join(' · ') ] : []);
-	drawRecheckButton(page, page.summaryAction, page.summaryBtn, null, _('Check all uplinks'));
+	drawRecheckButton(page, page.summaryAction, page.summaryBtn, null, _('Check all'));
 	page.summaryBar.style.display = '';
 }
 
@@ -418,7 +371,7 @@ function drawStatus(page) {
 		setRows(page.uplinkTable, page.uplinkHeader, []);
 		page.uplinkWrap.style.display = 'none';
 		page.summaryBar.style.display = 'none';
-		dom.content(page.summaryBanner, [ alertBox('info', _('connectivityd is not running'), [ cur.fault.text ]) ]);
+		dom.content(page.summaryBanner, [ alertBox('info', _('connectivityd not running'), [ cur.fault.text ]) ]);
 		dom.content(page.uplinkNotice, []);
 		dom.content(page.matrixHolder, []);
 		return;
@@ -429,7 +382,7 @@ function drawStatus(page) {
 		dom.content(page.uplinkNotice, []);
 	}
 	else {
-		dom.content(page.uplinkNotice, [ alertBox('warning', _('The connectivity status could not be read'), [
+		dom.content(page.uplinkNotice, [ alertBox('warning', _('Status unavailable'), [
 			conn.staleText(cur.fault, page.statusLast ? page.statusLast.at : null)
 		]) ]);
 	}
@@ -457,9 +410,9 @@ function drawStatus(page) {
 		page.uplinkKeys = null;
 		setRows(page.uplinkTable, page.uplinkHeader, []);
 		page.uplinkWrap.style.display = 'none';
-		dom.content(page.matrixHolder, [ E('p', {}, [ _('No uplink matrix available.') ]) ]);
+		dom.content(page.matrixHolder, []);
 		if (cur.ok)
-			dom.content(page.uplinkNotice, [ E('p', {}, [ _('connectivityd is running and currently reports no uplink.') ]) ]);
+			dom.content(page.uplinkNotice, [ E('p', {}, [ _('No uplinks') ]) ]);
 		return;
 	}
 
@@ -512,8 +465,8 @@ function syncUplinkFilter(page) {
 
 	page.filterNamesSig = sig;
 	opts = [
-		E('option', { 'value': '' }, [ _('All uplinks & rollup') ]),
-		E('option', { 'value': '__global__' }, [ _('Global rollup only') ])
+		E('option', { 'value': '' }, [ _('All') ]),
+		E('option', { 'value': '__global__' }, [ _('Global') ])
 	];
 
 	names.forEach(function(n) {
@@ -550,7 +503,7 @@ function historyRow(tr, replyAt) {
 	}
 
 	if (conn.isFigure(tr.at))
-		timeTitle = _('Router boot +%s').format(conn.duration(tr.at));
+		timeTitle = _('+%s').format(conn.duration(tr.at));
 
 	if (typeof tr.uplink == 'string' && tr.uplink != '') {
 		uplinkNodes.push(E('code', {}, [ tr.uplink ]));
@@ -558,8 +511,7 @@ function historyRow(tr, replyAt) {
 			uplinkNodes.push(E('div', { 'class': 'conn-sub' }, [ tr.device ]));
 	}
 	else {
-		uplinkNodes.push(E('strong', {}, [ _('All uplinks') ]));
-		uplinkNodes.push(E('div', { 'class': 'conn-sub' }, [ _('global rollup') ]));
+		uplinkNodes.push(E('strong', {}, [ _('Global') ]));
 	}
 
 	transNodes.push(stateLed(tr.from));
@@ -572,17 +524,14 @@ function historyRow(tr, replyAt) {
 
 	if (tr.global_changed === true && tr.uplink != null) {
 		transNodes.push(' ');
-		transNodes.push(E('span', {
-			'class': 'conn-badge',
-			'title': _('This transition changed the global connectivity state to %s.').format(conn.stateText(tr.global))
-		}, [ _('global') ]));
+		transNodes.push(E('span', { 'class': 'conn-badge' }, [ _('global') ]));
 	}
 
 	if (typeof tr.detail == 'string' && tr.detail != '')
 		reasonNodes.push(' — ' + tr.detail);
 
 	if (typeof tr.portal_host == 'string' && tr.portal_host != '')
-		reasonNodes.push(' · ' + _('portal host %s').format(tr.portal_host));
+		reasonNodes.push(' · ' + tr.portal_host);
 
 	qSummary = L.isObject(tr.quality) ? conn.qualitySummaryText(tr.quality) : '';
 	if (qSummary)
@@ -591,7 +540,7 @@ function historyRow(tr, replyAt) {
 	if (L.isObject(tr.families)) {
 		fams = tr.families;
 		reasonNodes.push(E('div', { 'class': 'conn-sub' }, [
-			'IPv4: %s · IPv6: %s'.format(conn.stateText(fams['4']), conn.stateText(fams['6']))
+			'v4: %s · v6: %s'.format(conn.stateText(fams['4']), conn.stateText(fams['6']))
 		]));
 	}
 
@@ -626,7 +575,7 @@ function drawHistory(page) {
 		setRows(page.historyTable, page.historyHeader, []);
 		page.historyControls.style.display = 'none';
 		page.historyWrap.style.display = 'none';
-		dom.content(page.historyNotice, [ alertBox('info', _('Transition history is not available'), [ cur.fault.text ]) ]);
+		dom.content(page.historyNotice, [ alertBox('info', _('History unavailable'), [ cur.fault.text ]) ]);
 		return;
 	}
 
@@ -635,7 +584,7 @@ function drawHistory(page) {
 		dom.content(page.historyNotice, []);
 	}
 	else {
-		dom.content(page.historyNotice, [ alertBox('warning', _('The transition history could not be read'), [
+		dom.content(page.historyNotice, [ alertBox('warning', _('History unavailable'), [
 			conn.staleText(cur.fault, page.historyLast ? page.historyLast.at : null)
 		]) ]);
 	}
@@ -654,26 +603,16 @@ function drawHistory(page) {
 		page.historyControls.style.display = 'none';
 		page.historyWrap.style.display = 'none';
 		if (cur.ok)
-			dom.content(page.historyNotice, [ E('p', {}, [
-				_('Transition history is disabled (history_size is 0 in Settings).')
-			]) ]);
+			dom.content(page.historyNotice, [ E('p', {}, [ _('History disabled') ]) ]);
 		return;
 	}
 
 	filtered = conn.filterTransitions(doc.transitions, page.uplinkFilter, page.stateFilter);
 	page.historyControls.style.display = '';
 
-	if (conn.isFigure(doc.total) && conn.isFigure(doc.capacity)) {
-		if (doc.total > doc.transitions.length)
-			meta = _('Showing %d of %d retained transitions (%d total since daemon start; buffer holds %d).').format(
-				filtered.length, doc.transitions.length, doc.total, doc.capacity);
-		else
-			meta = _('Showing %d of %d transitions since daemon start (buffer holds %d).').format(
-				filtered.length, doc.transitions.length, doc.capacity);
-	}
-	else {
-		meta = _('Showing %d transitions.').format(filtered.length);
-	}
+	meta = conn.isFigure(doc.total)
+		? '%d / %d'.format(filtered.length, doc.total)
+		: String(filtered.length);
 
 	dom.content(page.historyMeta, [ meta ]);
 
@@ -682,9 +621,7 @@ function drawHistory(page) {
 		page.historyWrap.style.display = 'none';
 		if (cur.ok)
 			dom.content(page.historyNotice, [ E('p', {}, [
-				doc.transitions.length
-					? _('No transitions match the selected filter.')
-					: _('No state transitions have been recorded since connectivityd started.')
+				doc.transitions.length ? _('No matching transitions') : _('No transitions')
 			]) ]);
 		return;
 	}
@@ -712,24 +649,24 @@ return view.extend({
 
 		uplinkSelect = E('select', {
 			'class': 'cbi-input-select',
-			'aria-label': _('Filter transitions by uplink'),
+			'aria-label': _('Uplink'),
 			'change': function(ev) {
 				page.uplinkFilter = (ev && ev.target) ? ev.target.value : uplinkSelect.value;
 				drawHistory(page);
 			}
 		}, [
-			E('option', { 'value': '' }, [ _('All uplinks & rollup') ]),
-			E('option', { 'value': '__global__' }, [ _('Global rollup only') ])
+			E('option', { 'value': '' }, [ _('All') ]),
+			E('option', { 'value': '__global__' }, [ _('Global') ])
 		]);
 
-		stateOpts = [ E('option', { 'value': '' }, [ _('All target states') ]) ];
+		stateOpts = [ E('option', { 'value': '' }, [ _('All') ]) ];
 		conn.STATE_ORDER.forEach(function(st) {
 			stateOpts.push(E('option', { 'value': st }, [ conn.stateText(st) ]));
 		});
 
 		stateSelect = E('select', {
 			'class': 'cbi-input-select',
-			'aria-label': _('Filter transitions by state'),
+			'aria-label': _('State'),
 			'change': function(ev) {
 				page.stateFilter = (ev && ev.target) ? ev.target.value : stateSelect.value;
 				drawHistory(page);
@@ -738,21 +675,21 @@ return view.extend({
 
 		page = {
 			fault: E('div'),
-			summaryBanner: E('div', {}, [ progress(_('Loading connectivity status…')) ]),
+			summaryBanner: E('div', {}, [ progress(_('Loading…')) ]),
 			summaryMeta: E('div', { 'class': 'conn-summary-meta' }),
 			summaryAction: E('div', { 'class': 'conn-summary-action' }),
 			summaryBtn: { button: null, label: null },
 			uplinkNotice: E('div'),
 			uplinkHeader: headingRow([
 				UPLINK_COLUMNS.uplink, UPLINK_COLUMNS.device, UPLINK_COLUMNS.state,
-				UPLINK_COLUMNS.quality, UPLINK_COLUMNS.families, UPLINK_COLUMNS.reason,
+				UPLINK_COLUMNS.quality, UPLINK_COLUMNS.v4, UPLINK_COLUMNS.v6,
 				UPLINK_COLUMNS.age, UPLINK_COLUMNS.action
 			], uplinkNum),
 			uplinkRows: {},
 			uplinkKeys: null,
 			recheckResult: E('div'),
 			matrixHolder: E('div'),
-			historyNotice: E('div', {}, [ progress(_('Loading transition history…')) ]),
+			historyNotice: E('div', {}, [ progress(_('Loading…')) ]),
 			historyMeta: E('span', { 'class': 'conn-history-meta' }),
 			historyHeader: headingRow([
 				HISTORY_COLUMNS.time, HISTORY_COLUMNS.uplink, HISTORY_COLUMNS.transition,
@@ -784,7 +721,7 @@ return view.extend({
 
 		page.historyControls = E('div', { 'class': 'conn-filters', 'style': 'display:none' }, [
 			E('label', { 'class': 'conn-filter-item' }, [ _('Uplink'), ' ', uplinkSelect ]),
-			E('label', { 'class': 'conn-filter-item' }, [ _('New state'), ' ', stateSelect ]),
+			E('label', { 'class': 'conn-filter-item' }, [ _('State'), ' ', stateSelect ]),
 			page.historyMeta
 		]);
 
@@ -792,7 +729,7 @@ return view.extend({
 		page.historyWrap = E('div', { 'style': 'overflow-x:auto;display:none' }, [ page.historyTable ]);
 
 		function report(text) {
-			dom.content(page.fault, text ? [ alertBox('danger', _('This page has a fault'), [ text ]) ] : []);
+			dom.content(page.fault, text ? [ alertBox('danger', _('Error'), [ text ]) ] : []);
 		}
 
 		tick = conn.guarded(function() {
@@ -855,8 +792,6 @@ return view.extend({
 				'.conn-sub{font-size:0.88em;opacity:0.72;margin-top:2px}' +
 				'.conn-summary-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-top:6px}' +
 				'.conn-summary-meta{font-size:0.9em;opacity:0.8}' +
-				'.conn-fam-line{line-height:1.5}' +
-				'.conn-fam-tag{display:inline-block;min-width:1.6em;font-weight:600;opacity:0.75}' +
 				'.conn-matrix-block{margin-bottom:14px}' +
 				'.conn-matrix-block h4{margin:6px 0 6px 0}' +
 				'.conn-pill{display:inline-flex;align-items:center;gap:5px;padding:1px 7px;border-radius:3px;font-size:0.86em;border:1px solid rgba(128,128,128,0.35)}' +
@@ -869,9 +804,6 @@ return view.extend({
 				'.conn-history-meta{font-size:0.9em;opacity:0.75;margin-left:auto}'
 			]),
 			E('h2', {}, [ _('Connectivity') ]),
-			E('div', { 'class': 'cbi-map-descr' }, [
-				_('Live per-uplink connectivity, ongoing link quality, Target × Method probe matrix (built-in and addon groups), and state transition history. Updates every 3 seconds.')
-			]),
 			page.fault,
 			E('div', { 'class': 'cbi-section' }, [
 				page.summaryBanner,
@@ -885,16 +817,10 @@ return view.extend({
 			]),
 			E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, [ _('Targets × Methods Matrix') ]),
-				E('div', { 'class': 'cbi-section-descr' }, [
-					_('Built-in targets and dynamically registered addon target groups across HTTP, HTTPS, DNS (including poisoning detection), Ping, and TCP. Hover any cell for detailed timing and loss breakdown.')
-				]),
 				page.matrixHolder
 			]),
 			E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, [ _('Transition History') ]),
-				E('div', { 'class': 'cbi-section-descr' }, [
-					_('State transitions recorded in memory by connectivityd since the daemon started, newest first. Stable timers never reset on periodic re-probes that keep the same state.')
-				]),
 				page.historyControls,
 				page.historyNotice,
 				page.historyWrap

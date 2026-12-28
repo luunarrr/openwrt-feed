@@ -195,8 +195,7 @@ else if (which == 'config') {
 		timeout: '0',
 		connect_timeout: '2',
 		resolve_timeout: '4',
-		recheck_min_interval: '10',
-		hotplug: 'off'
+		recheck_min_interval: '10'
 	};
 	push(config.probes,
 	     { '.name': 'redirect', url: 'http://probe.example/', status: '302' },
@@ -1165,7 +1164,8 @@ function drive_config(rec, uloop) {
 	chk('the one usable probe makes the uplink full', field_of('office', 'state'), 'full');
 	chk('the refused and the disabled probes do not run',
 	    next_proc(uloop, 'connectivity-probe') == null && next_proc(uloop, 'connectivity-resolve') == null, true);
-	chk('with option hotplug off there is no hotplug call', length(hotplug_calls(uloop)), 0);
+	chk('hotplug always runs on announcement', length(hotplug_calls(uloop)), 1);
+	drain_hotplug(uloop);
 	chk('the events go out all the same', last_event(rec, 'connectivity.full', 'office') != null, true);
 	chk('interval_full 0 arms no heartbeat', armed(uloop), '');
 

@@ -1,7 +1,8 @@
 // Stand-in for ucode-mod-socket so offline daemon scenarios can exercise
-// device-bound UDP DNS probing and on-path race-poisoning detection.
+// device-bound UDP DNS probing (with sock.send) and non-blocking TCP probes.
 
 let sockets = [];
+let last_err = 0;
 
 function create(domain, stype, proto) {
 	let s = {
@@ -11,6 +12,8 @@ function create(domain, stype, proto) {
 		opts: {},
 		sent: [],
 		rx_queue: [],
+		connected: null,
+		so_error: 0,
 		closed: false,
 		handle_cb: null
 	};
@@ -21,10 +24,24 @@ function create(domain, stype, proto) {
 			s.opts[opt] = val;
 			return true;
 		},
-		sendto: function(data, dst) {
+		getopt: function(level, opt) {
+			if (opt == 4)
+				return s.so_error;
+			return s.opts[opt];
+		},
+		connect: function(dst) {
+			if (s.closed) {
+				last_err = 9;
+				return null;
+			}
+			s.connected = dst;
+			last_err = 115;
+			return null;
+		},
+		send: function(data, flags, dst) {
 			if (s.closed)
 				return null;
-			push(s.sent, { data: data, dst: dst });
+			push(s.sent, { data: data, flags: flags, dst: dst });
 			return length(data);
 		},
 		recv: function(max) {
@@ -51,16 +68,25 @@ function deliver(sock_rec, pkt) {
 	return true;
 }
 
+function error(numeric) {
+	if (numeric)
+		return last_err;
+	return last_err == 115 ? 'Operation in progress' : '';
+}
+
 return {
 	__sockets: sockets,
 	__deliver: deliver,
 
 	AF_INET: 2,
 	AF_INET6: 10,
+	SOCK_STREAM: 1,
 	SOCK_DGRAM: 2,
 	SOCK_NONBLOCK: 2048,
 	SOL_SOCKET: 1,
+	SO_ERROR: 4,
 	SO_BINDTODEVICE: 25,
 
-	create: create
+	create: create,
+	error: error
 };

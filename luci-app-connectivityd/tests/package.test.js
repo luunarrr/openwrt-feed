@@ -63,10 +63,11 @@ test('ACL separates read-only status/history/targets, write recheck/signal, and 
 	assert.deepEqual(config.write.uci, [ 'connectivity' ]);
 });
 
-test('menu gates Overview on read-only status ACL and Settings on config ACL', function() {
+test('menu exposes separate Status and Network config pages with distinct ACLs', function() {
 	const menu = JSON.parse(harness.read('root/usr/share/luci/menu.d/luci-app-connectivityd.json'));
 
+	assert.equal(menu['admin/status/connectivity'].action.path, 'connectivity/status');
 	assert.deepEqual(menu['admin/status/connectivity'].depends.acl, [ 'luci-app-connectivityd-status' ]);
-	assert.deepEqual(menu['admin/status/connectivity/status'].depends.acl, [ 'luci-app-connectivityd-status' ]);
-	assert.deepEqual(menu['admin/status/connectivity/config'].depends.acl, [ 'luci-app-connectivityd-config' ]);
+	assert.equal(menu['admin/network/connectivity'].action.path, 'connectivity/config');
+	assert.deepEqual(menu['admin/network/connectivity'].depends.acl, [ 'luci-app-connectivityd-config' ]);
 });

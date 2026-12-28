@@ -113,6 +113,7 @@ return {
 	__fire: fire,
 
 	ULOOP_READ: 1,
+	ULOOP_WRITE: 2,
 
 	init: function() { return true; },
 	guard: function(cb) { return true; },
