@@ -16,6 +16,12 @@ on:
   repository_dispatch:
     types: [release, master]
   workflow_dispatch:
+    inputs:
+      sdk_mirror:
+        description: "Optional one-time OpenWrt SDK mirror base URL (e.g. https://ftp.halifax.rwth-aachen.de/openwrt)"
+        required: false
+        default: ""
+        type: string
   # A dropped dispatch would otherwise leave the master channel pinned to
   # whatever it last saw, with nothing anywhere saying so.
   schedule:
@@ -781,6 +787,7 @@ jobs:
       # avoids it: an ::add-mask:: step cannot protect its own env. Not
       # hypothetical; it is what happened here on the first real run.
       - name: Build
+        if: ${{ inputs.sdk_mirror == '' }}
         uses: openwrt/gh-action-sdk@main
         env:
           ARCH: ${{ matrix.arch }}-${{ env.OPENWRT_VERSION }}
@@ -794,6 +801,48 @@ jobs:
           # checks cannot work here -- the bind mount at /feed has no .git.
           NO_REFRESH_CHECK: 1
           NO_SHFMT_CHECK: 1
+
+      - name: Build (SDK mirror override)
+        if: ${{ inputs.sdk_mirror != '' }}
+        env:
+          ARCH: ${{ matrix.arch }}-${{ env.OPENWRT_VERSION }}
+          FEED_DIR: ${{ github.workspace }}/feed
+          FEEDNAME: hysteria
+          PACKAGES: hysteria2-ppp luci-proto-hysteria ppp connectivityd luci-app-connectivityd
+          INDEX: 1
+          V: s
+          PRIVATE_KEY: ${{ secrets.FEED_SIGNING_KEY }}
+          NO_REFRESH_CHECK: 1
+          NO_SHFMT_CHECK: 1
+          UPSTREAM_URL: ${{ inputs.sdk_mirror }}
+          FILE_HOST: ${{ inputs.sdk_mirror }}
+        run: |
+          set -euo pipefail
+          case "$FILE_HOST" in
+            https://*) ;;
+            *) echo "::error::sdk_mirror must be an https:// URL"; exit 1 ;;
+          esac
+          curl -fsSL https://raw.githubusercontent.com/openwrt/gh-action-sdk/main/entrypoint.sh -o /tmp/sdk-entrypoint.sh
+          chmod 755 /tmp/sdk-entrypoint.sh
+          sudo chown -R 1000:1000 "${{ github.workspace }}" "$FEED_DIR"
+          rc=0
+          docker run --rm \
+            --env UPSTREAM_URL \
+            --env FILE_HOST \
+            --env FEEDNAME \
+            --env PRIVATE_KEY \
+            --env NO_REFRESH_CHECK \
+            --env NO_SHFMT_CHECK \
+            --env PACKAGES \
+            --env INDEX \
+            --env V \
+            -v "${{ github.workspace }}:/artifacts" \
+            -v "${FEED_DIR}:/feed" \
+            -v /tmp/sdk-entrypoint.sh:/entrypoint.sh:ro \
+            --entrypoint /entrypoint.sh \
+            "ghcr.io/openwrt/sdk:${ARCH}" || rc=$?
+          sudo chown -R --reference="${{ github.workspace }}/.." "${{ github.workspace }}"
+          exit "$rc"
 
       # A green build and an installable feed are separate claims. Check the
       # second one: every package present, and an index next to them.
