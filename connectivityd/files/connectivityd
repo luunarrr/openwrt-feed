@@ -57,6 +57,7 @@ let uplinks = {};
 let INSTANCE = null;
 let GENERATION = 0;
 let CYCLE_SERIAL = 0;
+let GROUP_GEN = 0;
 let DNS_TXID = 0x1000;
 let GLOBAL = cl.UNKNOWN;
 let GLOBAL_PREV = cl.UNKNOWN;
@@ -119,6 +120,25 @@ function now() {
 function now_ms() {
 	let up = uptime();
 	return up == null ? null : up.secs * 1000 + up.cs * 10;
+}
+
+function mono_clock() {
+	let c = clock(true);
+	if (type(c) == 'array' && length(c) >= 2 && c[0] != null && c[1] != null)
+		return c;
+	let up = uptime();
+	if (up == null)
+		return null;
+	return [ up.secs, up.cs * 10000000 ];
+}
+
+function elapsed_ms(t0, t1) {
+	if (!t0 || !t1)
+		return null;
+	let ms = (t1[0] - t0[0]) * 1000.0 + (t1[1] - t0[1]) / 1000000.0;
+	if (ms < 0)
+		return null;
+	return int(ms * 10 + 0.5) / 10.0;
 }
 
 function elapsed(since) {
@@ -497,6 +517,26 @@ function load_config() {
 	return c;
 }
 
+function target_matches_uplink(t, uname) {
+	if (type(t.uplinks) != 'array' || !length(t.uplinks))
+		return true;
+	for (let name in t.uplinks)
+		if (name == uname)
+			return true;
+	return false;
+}
+
+function addon_probe_current(spec) {
+	if (!spec || !spec.is_addon)
+		return true;
+	let grp = addon_groups[spec.group];
+	if (!grp)
+		return false;
+	if (spec.group_gen != null && grp.gen != spec.group_gen)
+		return false;
+	return true;
+}
+
 // Return all active probes for an uplink (built-in + matching addon groups),
 // optionally filtered by method, periodic flag, or target key.
 function probes_for_uplink(u, opts) {
@@ -520,16 +560,8 @@ function probes_for_uplink(u, opts) {
 			continue;
 		let grp = addon_groups[gname];
 		for (let t in grp.targets) {
-			if (type(t.uplinks) == 'array' && length(t.uplinks)) {
-				let matched = false;
-				for (let uname in t.uplinks)
-					if (uname == u.name) {
-						matched = true;
-						break;
-					}
-				if (!matched)
-					continue;
-			}
+			if (!target_matches_uplink(t, u.name))
+				continue;
 			for (let p in t.probes) {
 				if (want_method != null && p.type != want_method)
 					continue;
@@ -553,7 +585,7 @@ function target_meta(key) {
 				return { id: t.key, group: gname, label: t.label, builtin: false };
 	}
 
-	return { id: key, group: 'builtin', label: key, builtin: true };
+	return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -680,6 +712,7 @@ function new_uplink(name, iface) {
 		cycle: null,
 		timer: null,
 		method_timers: {},
+		pending_groups: {},
 
 		signal_timer: null,
 		signal_first_at: null,
@@ -734,8 +767,11 @@ function copy_matrix_doc(m) {
 }
 
 function ensure_matrix_row(u, tkey) {
+	let meta = target_meta(tkey);
+	if (!meta)
+		return null;
+
 	if (!exists(u.matrix, tkey)) {
-		let meta = target_meta(tkey);
 		u.matrix[tkey] = {
 			group: meta.group,
 			label: meta.label,
@@ -743,6 +779,11 @@ function ensure_matrix_row(u, tkey) {
 			state: cl.UNKNOWN,
 			methods: {}
 		};
+	}
+	else {
+		u.matrix[tkey].group = meta.group;
+		u.matrix[tkey].label = meta.label;
+		u.matrix[tkey].builtin = meta.builtin;
 	}
 	return u.matrix[tkey];
 }
@@ -1625,7 +1666,7 @@ function run_tcp_probe(u, cyc, spec, done) {
 			}
 		}
 
-		let t0 = now_ms();
+		let t0 = mono_clock();
 		let finished = false;
 		let handle = null;
 		let timer = null;
@@ -1647,8 +1688,8 @@ function run_tcp_probe(u, cyc, spec, done) {
 			if (!cycle_live(u, cyc))
 				return;
 
-			let t1 = now_ms();
-			let tcp_ms = (code == 0 && t0 != null && t1 != null && t1 >= t0) ? (t1 - t0) : null;
+			let t1 = mono_clock();
+			let tcp_ms = (code == 0) ? elapsed_ms(t0, t1) : null;
 			done({
 				exit: code,
 				remote_ip: target,
@@ -1816,7 +1857,7 @@ function run_dns_probe(u, cyc, spec, done) {
 			}
 		}
 
-		let t0 = now_ms();
+		let t0 = mono_clock();
 		let sent = sock.send(query, 0, { address: server, port: 53 });
 		if (sent == null) {
 			sock.close();
@@ -1863,8 +1904,8 @@ function run_dns_probe(u, cyc, spec, done) {
 				let parsed = cl.dns_parse_response(pkt, txid, rtype);
 				if (!parsed)
 					continue;
-				let t1 = now_ms();
-				let rtt = (t0 != null && t1 != null && t1 >= t0) ? (t1 - t0) : null;
+				let t1 = mono_clock();
+				let rtt = elapsed_ms(t0, t1);
 				if (first_ms == null)
 					first_ms = rtt;
 				parsed.rtt_ms = rtt;
@@ -1907,7 +1948,7 @@ function run_dns_probe(u, cyc, spec, done) {
 
 	let out = sprintf('%s/%s.%d.dnsprobe', PROBEDIR, u.name, cyc.serial);
 	fs.unlink(out);
-	let t0 = now_ms();
+	let t0 = mono_clock();
 	let budget = sprintf('%d', cfg.dns_timeout);
 	let script = 'exec "$1" -type="$2" -timeout="$3" -retry=1 "$4" "$5" > "$6" 2>&1';
 	let args = [ '-c', script, 'connectivity-dnsprobe', NSLOOKUP, rtype, budget, spec.host, server, out ];
@@ -1925,8 +1966,8 @@ function run_dns_probe(u, cyc, spec, done) {
 			if (!cycle_live(u, cyc))
 				return;
 
-			let t1 = now_ms();
-			let rtt = (t0 != null && t1 != null && t1 >= t0) ? (t1 - t0) : null;
+			let t1 = mono_clock();
+			let rtt = elapsed_ms(t0, t1);
 			let ips = parse_nslookup_all(txt, rtype);
 			let rcode = 0;
 			if (!length(ips) && txt && match(txt, /NXDOMAIN|can't find/i))
@@ -1963,6 +2004,8 @@ function merge_cycle_into_matrix(u, cyc) {
 	for (let r in cyc.results) {
 		if (!r || !r.target || !r.kind)
 			continue;
+		if (!addon_probe_current(r))
+			continue;
 		if (!exists(grouped, r.target))
 			grouped[r.target] = {};
 		if (!exists(grouped[r.target], r.kind))
@@ -1972,6 +2015,8 @@ function merge_cycle_into_matrix(u, cyc) {
 
 	for (let tkey in grouped) {
 		let row = ensure_matrix_row(u, tkey);
+		if (!row)
+			continue;
 
 		for (let kd in grouped[tkey]) {
 			let list = grouped[tkey][kd];
@@ -2134,6 +2179,7 @@ function finish_cycle(u) {
 
 	if (!u.removed) {
 		if (cyc.escalate) {
+			u.pending_groups = {};
 			start_cycle(u, cyc.escalate);
 			return;
 		}
@@ -2142,6 +2188,14 @@ function finish_cycle(u) {
 			let queued = u.signal_queued;
 			u.signal_queued = null;
 			trigger_signal(u, queued.source, queued.event, queued.reason);
+		}
+
+		if (!u.cycle) {
+			for (let gname in keys(u.pending_groups)) {
+				delete u.pending_groups[gname];
+				if (exists(addon_groups, gname) && start_target_cycle(u, gname))
+					return;
+			}
 		}
 
 		arm(u);
@@ -2157,6 +2211,9 @@ step_cycle = function(u) {
 	while (cyc.next < length(cyc.queue)) {
 		let spec = cyc.queue[cyc.next];
 		cyc.next = cyc.next + 1;
+
+		if (!addon_probe_current(spec))
+			continue;
 
 		if (spec.family == '4' && !u.has4)
 			continue;
@@ -2208,6 +2265,8 @@ step_cycle = function(u) {
 			}
 
 			verdict.is_addon = spec.is_addon ? true : false;
+			verdict.group = spec.group;
+			verdict.group_gen = spec.group_gen;
 			push(cyc.results, verdict);
 
 			if (verdict.state == cl.FULL && verdict.family != null)
@@ -2318,6 +2377,7 @@ start_cycle = function(u, trigger) {
 	if (!u.up || u.device == null) {
 		u.families = { '4': cl.NONE, '6': cl.NONE };
 		u.matrix = {};
+		u.pending_groups = {};
 		stop_method_timers(u);
 		adopt(u, cl.NONE, u.device == null ? 'no_device' : 'interface_down', null, null, true, trigger || 'netifd');
 		arm(u);
@@ -2327,6 +2387,7 @@ start_cycle = function(u, trigger) {
 	if (!u.has4 && !u.has6) {
 		u.families = { '4': cl.NONE, '6': cl.NONE };
 		u.matrix = {};
+		u.pending_groups = {};
 		stop_method_timers(u);
 		adopt(u, cl.NONE, 'no_default_route', null, null, true, trigger || 'netifd');
 		arm(u);
@@ -2342,6 +2403,7 @@ start_cycle = function(u, trigger) {
 	}
 
 	CYCLE_SERIAL = CYCLE_SERIAL + 1;
+	u.pending_groups = {};
 
 	u.cycle = {
 		serial: CYCLE_SERIAL,
@@ -2617,6 +2679,7 @@ function apply_facts(u, f) {
 		u.families = { '4': cl.NONE, '6': cl.NONE };
 		u.matrix = {};
 		u.ping_windows = {};
+		u.pending_groups = {};
 		u.ping_consec_fail = 0;
 		u.dns_poisoned = false;
 		u.streak = 0;
@@ -2875,6 +2938,28 @@ function on_netifd_notify(notify) {
 // ---------------------------------------------------------------------------
 // Addon target group management
 
+function prune_group_rows(u, gname, keep_keys) {
+	let prefix = gname + '/';
+	let plen = length(prefix);
+
+	for (let tk in keys(u.matrix)) {
+		if (keep_keys && exists(keep_keys, tk))
+			continue;
+		let row = u.matrix[tk];
+		if ((row && row.group == gname) || substr(tk, 0, plen) == prefix) {
+			delete u.matrix[tk];
+			delete u.ping_windows[tk];
+		}
+	}
+
+	for (let tk in keys(u.ping_windows)) {
+		if (keep_keys && exists(keep_keys, tk))
+			continue;
+		if (substr(tk, 0, plen) == prefix)
+			delete u.ping_windows[tk];
+	}
+}
+
 function remove_group_internal(gname) {
 	let grp = addon_groups[gname];
 	if (!grp)
@@ -2883,18 +2968,12 @@ function remove_group_internal(gname) {
 	if (grp.timer)
 		grp.timer.cancel();
 
-	let keys_to_drop = {};
-	for (let t in grp.targets)
-		keys_to_drop[t.key] = true;
-
 	delete addon_groups[gname];
 
 	for (let uname in uplinks) {
 		let u = uplinks[uname];
-		for (let tk in keys_to_drop) {
-			delete u.matrix[tk];
-			delete u.ping_windows[tk];
-		}
+		prune_group_rows(u, gname, null);
+		delete u.pending_groups[gname];
 		arm_method_timers(u);
 	}
 
@@ -3285,22 +3364,16 @@ function method_targets_set(req) {
 	}
 
 	// Atomically replace existing group, dropping stale matrix rows for removed keys.
-	let new_keys = {};
+	GROUP_GEN = GROUP_GEN + 1;
+	let gen = GROUP_GEN;
 	for (let t in parsed_targets)
-		new_keys[t.key] = true;
+		for (let p in t.probes)
+			p.group_gen = gen;
 
 	if (exists(addon_groups, gname)) {
 		let old_grp = addon_groups[gname];
 		if (old_grp.timer)
 			old_grp.timer.cancel();
-		for (let ot in old_grp.targets) {
-			if (!exists(new_keys, ot.key)) {
-				for (let uname in uplinks) {
-					delete uplinks[uname].matrix[ot.key];
-					delete uplinks[uname].ping_windows[ot.key];
-				}
-			}
-		}
 	}
 
 	let ttl_timer = null;
@@ -3314,6 +3387,7 @@ function method_targets_set(req) {
 
 	addon_groups[gname] = {
 		group: gname,
+		gen: gen,
 		ttl: ttl,
 		updated_at: now(),
 		timer: ttl_timer,
@@ -3322,13 +3396,37 @@ function method_targets_set(req) {
 
 	for (let uname in uplinks) {
 		let u = uplinks[uname];
+		let keep_keys = {};
+		let active = (u.up && u.device != null && (u.has4 || u.has6));
+
 		for (let t in parsed_targets) {
-			let row = ensure_matrix_row(u, t.key);
-			row.label = t.label;
+			if (target_matches_uplink(t, uname))
+				keep_keys[t.key] = true;
 		}
+
+		prune_group_rows(u, gname, active ? keep_keys : null);
+
+		if (active) {
+			for (let t in parsed_targets) {
+				if (!exists(keep_keys, t.key))
+					continue;
+				let row = ensure_matrix_row(u, t.key);
+				if (row)
+					row.label = t.label;
+			}
+		}
+
 		arm_method_timers(u);
-		if (!u.cycle)
+		if (!u.cycle) {
+			delete u.pending_groups[gname];
 			start_target_cycle(u, gname);
+		}
+		else if (active && length(keys(keep_keys)) > 0) {
+			u.pending_groups[gname] = true;
+		}
+		else {
+			delete u.pending_groups[gname];
+		}
 	}
 
 	if (obj) {

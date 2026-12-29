@@ -1553,6 +1553,77 @@ function drive_targets(rec, uloop) {
 	let rm = ask('targets_remove', { group: 'hysteria:hy' });
 	chk('targets_remove succeeds', rm != null && rm.ok && rm.removed, true);
 	chk('lac-2 removed from matrix', status_of('wan').matrix['hysteria:hy/lac-2'] == null, true);
+
+	// Mid-cycle replacement must NOT resurrect removed targets as builtin ghosts,
+	// must skip remaining stale probes, and must probe the new targets once the
+	// in-flight cycle completes.
+	let ok3 = ask('targets_set', {
+		group: 'hysteria:hy',
+		targets: [
+			{ id: 'lac-old-a', label: 'LAC Old A', probes: [ { method: 'ping', host: '198.51.100.31', family: '4' } ] },
+			{ id: 'lac-old-b', label: 'LAC Old B', probes: [ { method: 'ping', host: '198.51.100.32', family: '4' } ] },
+			{ id: 'lac-old-c', label: 'LAC Old C', probes: [ { method: 'ping', host: '198.51.100.33', family: '4' } ] }
+		]
+	});
+	chk('mid-cycle setup targets_set succeeds', ok3 != null && ok3.ok && ok3.count == 3, true);
+
+	p = next_proc(uloop, 'connectivity-ping');
+	chk('lac-old-a ping started', p != null, true);
+	if (p != null)
+		answer_ping(p, 1, "1 packets transmitted, 0 packets received, 100% packet loss\n");
+
+	let p_inflight = next_proc(uloop, 'connectivity-ping');
+	chk('lac-old-b ping in flight', p_inflight != null, true);
+
+	// Replace the group while lac-old-a is already in cyc.results, lac-old-b is
+	// in flight, and lac-old-c is still queued.
+	let ok4 = ask('targets_set', {
+		group: 'hysteria:hy',
+		targets: [
+			{ id: 'lac-new-1', label: 'LAC New 1', probes: [ { method: 'ping', host: '198.51.100.41', family: '4' } ] }
+		]
+	});
+	chk('mid-cycle replacement targets_set succeeds', ok4 != null && ok4.ok && ok4.count == 1, true);
+
+	if (p_inflight != null)
+		answer_ping(p_inflight, 1, "1 packets transmitted, 0 packets received, 100% packet loss\n");
+
+	// lac-old-c must be skipped; the queued refresh for lac-new-1 starts instead.
+	let p_new = next_proc(uloop, 'connectivity-ping');
+	chk('queued replacement target cycle started after old cycle', p_new != null, true);
+	chk('queued probe targets lac-new-1 (not stale lac-old-c)', p_new != null && has_arg(p_new, '198.51.100.41'), true);
+	if (p_new != null)
+		answer_ping(p_new, 0, "64 bytes from 198.51.100.41: seq=0 time=18.0 ms\n1 packets transmitted, 1 packets received, 0% packet loss\n");
+
+	st = status_of('wan');
+	chk('lac-old-a not resurrected', st.matrix['hysteria:hy/lac-old-a'] == null, true);
+	chk('lac-old-b not resurrected', st.matrix['hysteria:hy/lac-old-b'] == null, true);
+	chk('lac-old-c not resurrected', st.matrix['hysteria:hy/lac-old-c'] == null, true);
+	chk('lac-new-1 present', st.matrix['hysteria:hy/lac-new-1'] != null, true);
+	chk('lac-new-1 keeps addon metadata', st.matrix['hysteria:hy/lac-new-1'].builtin == false && st.matrix['hysteria:hy/lac-new-1'].group == 'hysteria:hy' && st.matrix['hysteria:hy/lac-new-1'].label == 'LAC New 1', true);
+	chk('lac-new-1 ping measured full', st.matrix['hysteria:hy/lac-new-1'].methods.ping != null ? st.matrix['hysteria:hy/lac-new-1'].methods.ping.state : null, 'full');
+
+	// Mid-cycle targets_remove must also leave no resurrected ghost rows.
+	let ok5 = ask('targets_set', {
+		group: 'hysteria:hy',
+		targets: [
+			{ id: 'lac-rm-a', label: 'LAC RM A', probes: [ { method: 'ping', host: '198.51.100.51', family: '4' } ] },
+			{ id: 'lac-rm-b', label: 'LAC RM B', probes: [ { method: 'ping', host: '198.51.100.52', family: '4' } ] }
+		]
+	});
+	chk('mid-cycle remove setup succeeds', ok5 != null && ok5.ok, true);
+	p = next_proc(uloop, 'connectivity-ping');
+	if (p != null)
+		answer_ping(p, 1, "1 packets transmitted, 0 packets received, 100% packet loss\n");
+	let p_rm = next_proc(uloop, 'connectivity-ping');
+	let rm2 = ask('targets_remove', { group: 'hysteria:hy' });
+	chk('mid-cycle targets_remove succeeds', rm2 != null && rm2.ok && rm2.removed, true);
+	if (p_rm != null)
+		answer_ping(p_rm, 1, "1 packets transmitted, 0 packets received, 100% packet loss\n");
+
+	st = status_of('wan');
+	chk('lac-rm-a not resurrected after mid-cycle remove', st.matrix['hysteria:hy/lac-rm-a'] == null, true);
+	chk('lac-rm-b not resurrected after mid-cycle remove', st.matrix['hysteria:hy/lac-rm-b'] == null, true);
 }
 
 function drive_periodic(rec, uloop) {
